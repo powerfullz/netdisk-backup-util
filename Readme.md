@@ -1,1 +1,88 @@
-Working In Progress...
+## netdisk-backup-util
+
+这个仓库内置了一个通过 OpenAPI Generator 生成的百度网盘（xpan）Python SDK（目录 `openapi_client/`）。
+
+目前提供一个**可直接运行**的示例：
+
+- 通过 **Device Code（设备码）** 完成 OAuth 登录，拿到 `access_token/refresh_token`
+- 通过 **precreate -> upload -> create** 上传一个文件到网盘
+
+> 为什么推荐设备码登录？
+>
+> - 命令行/脚本/服务器环境更方便
+> - 不需要搭建回调地址（redirect_uri）
+
+## 1) 准备：创建百度网盘应用
+
+在百度网盘开放平台创建应用并获取：
+
+- `API Key`（对应本项目 `BAIDU_CLIENT_ID`）
+- `Secret Key`（对应本项目 `BAIDU_CLIENT_SECRET`）
+
+同时确认你的应用已开通/申请了需要的权限（scope），本示例默认使用：
+
+- `basic,netdisk`
+
+## 2) 配置：填写 .env
+
+项目根目录已提供 `.env` 占位（不要把真实密钥提交到 git）：
+
+- `BAIDU_CLIENT_ID`
+- `BAIDU_CLIENT_SECRET`
+- `BAIDU_APP_NAME`
+
+关于 `BAIDU_APP_NAME`：
+
+- 上传路径会写到 `/apps/<APP_NAME>/...`
+- 这是百度网盘给第三方应用的“沙盒目录”风格路径
+
+## 3) 登录：Device Code 获取 token
+
+运行登录：
+
+- `python main.py login`
+
+脚本会打印：
+
+- `verification_url`：在浏览器打开
+- `user_code`：在页面输入并授权
+- （可选）`qrcode_url`：二维码授权
+
+授权成功后，会在项目根目录写入 token 缓存文件（默认 `.token.json`，可用 `BAIDU_TOKEN_CACHE` 改路径）。
+
+## 4) 上传：上传一个本地文件
+
+运行上传：
+
+- `python main.py upload --local demo/uploadtestdata/a.txt --remote a.txt`
+
+说明：
+
+- `--local` 是本地文件路径
+- `--remote` 如果是相对路径（例如 `a.txt`），脚本会自动拼成：
+	- `/apps/<BAIDU_APP_NAME>/a.txt`
+- 如果你直接传绝对路径（以 `/` 开头），脚本会按原样使用
+
+上传流程对应百度网盘 xpan 的标准三步：
+
+1. `xpanfileprecreate`：预上传，得到 `uploadid`
+2. `pcssuperfile2`：按 4MB 分片上传（小文件也按单分片处理）
+3. `xpanfilecreate`：合并分片并创建最终文件
+
+## 5) 常见问题排查
+
+### 401 / invalid_access_token
+
+- `access_token` 过期：脚本会优先用 `refresh_token` 自动刷新
+- `refresh_token` 也失效：重新运行 `python main.py login`
+
+### precreate 返回 errno != 0
+
+- 检查 `--remote` 路径是否符合第三方应用目录规则（一般要在 `/apps/<appname>/` 下）
+- 检查 scope 是否包含 `netdisk`
+
+### 上传分片失败
+
+- 网络问题：重试通常可恢复
+- 文件过大：默认分片 4MB，脚本通过 `--chunk-size` 可调整（一般不建议改）
+
