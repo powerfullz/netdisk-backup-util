@@ -69,6 +69,27 @@
 2. `pcssuperfile2`：按 4MB 分片上传（小文件也按单分片处理）
 3. `xpanfilecreate`：合并分片并创建最终文件
 
+## 4.1) 加密上传与解密
+
+本工具支持 **AES-128 分片加密上传**，会在网盘文件名后自动追加 `.encrypted`。
+
+准备：在 `.env` 设置加密密码：
+
+- `FILE_ENCRYPTION_PASSWORD`
+
+加密上传：
+
+- `python main.py upload --local demo/uploadtestdata/a.txt --remote a.txt --encrypt`
+
+解密文件：
+
+- `python main.py decrypt --input a.txt.encrypted`
+
+说明：
+
+- 解密默认输出为去掉 `.encrypted` 的同名文件（若不是该后缀则追加 `.decrypted`）
+- 加密过程与上传分片对齐，避免大文件占用过多内存
+
 ## 5) 常见问题排查
 
 ### 401 / invalid_access_token

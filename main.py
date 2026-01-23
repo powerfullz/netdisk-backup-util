@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from auth_flow import login_device_code, refresh_access_token_if_needed
+from encryption import decrypt_file, load_encryption_password
 from uploader import upload_file
 
 
@@ -85,8 +86,19 @@ def build_parser() -> argparse.ArgumentParser:
 	p_up.add_argument("--local", required=True, help="本地文件路径")
 	p_up.add_argument("--remote", required=True, help="网盘路径：绝对路径或相对 app 根路径")
 	p_up.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
+	p_up.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
+
+	p_dec = sub.add_parser("decrypt", help="解密 .encrypted 文件")
+	p_dec.add_argument("--input", required=True, help="输入 .encrypted 文件路径")
+	p_dec.add_argument("--output", help="输出文件路径（默认去掉 .encrypted 或追加 .decrypted）")
 
 	return p
+
+
+def _default_decrypt_output(input_path: str) -> str:
+	if input_path.endswith(".encrypted"):
+		return input_path[: -len(".encrypted")]
+	return input_path + ".decrypted"
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -99,9 +111,26 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 	if args.cmd == "upload":
 		access_token = refresh_access_token_if_needed(cfg.client_id, cfg.client_secret, cfg.token_cache)
-		res = upload_file(cfg.app_name, access_token, args.local, args.remote, chunk_size=args.chunk_size)
+		password = load_encryption_password() if args.encrypt else None
+		res = upload_file(
+			cfg.app_name,
+			access_token,
+			args.local,
+			args.remote,
+			chunk_size=args.chunk_size,
+			encrypt=args.encrypt,
+			password=password,
+		)
 		print("上传结果：")
 		print(json.dumps(res, ensure_ascii=False, indent=2) if isinstance(res, dict) else res)
+		return 0
+
+	if args.cmd == "decrypt":
+		_try_load_dotenv()
+		password = load_encryption_password()
+		output_path = args.output or _default_decrypt_output(args.input)
+		decrypt_file(args.input, output_path, password)
+		print(f"解密完成：{output_path}")
 		return 0
 
 	raise SystemExit("未知命令")

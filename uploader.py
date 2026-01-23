@@ -7,16 +7,40 @@ import os
 import openapi_client
 from openapi_client.api import fileupload_api
 
+from encryption import (
+	compute_encrypted_block_md5_list,
+	iter_encrypted_chunks,
+	prepare_encryption_meta,
+)
 from utils import compute_block_md5_list, iter_file_chunks, normalize_remote_path
 
 
-def upload_file(app_name: str, access_token: str, local_path: str, remote_path: str, *, chunk_size: int = 4 * 1024 * 1024) -> dict:
+def upload_file(
+	app_name: str,
+	access_token: str,
+	local_path: str,
+	remote_path: str,
+	*,
+	chunk_size: int = 4 * 1024 * 1024,
+	encrypt: bool = False,
+	password: str | None = None,
+) -> dict:
 	if not os.path.isfile(local_path):
 		raise SystemExit(f"本地文件不存在：{local_path}")
 
 	remote_path = normalize_remote_path(app_name, remote_path)
+	meta = None
+	if encrypt:
+		if not password:
+			raise SystemExit("启用加密上传时必须提供密码")
+		if not remote_path.endswith(".encrypted"):
+			remote_path += ".encrypted"
+		meta = prepare_encryption_meta(local_path, chunk_size)
 
-	md5_list, size = compute_block_md5_list(local_path, chunk_size)
+	if encrypt and meta:
+		md5_list, size = compute_encrypted_block_md5_list(local_path, password or "", meta)
+	else:
+		md5_list, size = compute_block_md5_list(local_path, chunk_size)
 	block_list_json = json.dumps(md5_list, ensure_ascii=False)
 
 	with openapi_client.ApiClient() as api_client:
@@ -43,7 +67,11 @@ def upload_file(app_name: str, access_token: str, local_path: str, remote_path: 
 			return pre if isinstance(pre, dict) else {"precreate": str(pre)}
 
 		# upload parts
-		for idx, chunk in enumerate(iter_file_chunks(local_path, chunk_size)):
+		if encrypt and meta:
+			chunk_iter = iter_encrypted_chunks(local_path, password or "", meta)
+		else:
+			chunk_iter = iter_file_chunks(local_path, chunk_size)
+		for idx, chunk in enumerate(chunk_iter):
 			bio = io.BytesIO(chunk)
 			# SDK 的 ApiClient 会读取 file_instance.name 来生成 multipart 的 filename
 			bio.name = os.path.basename(local_path)  # type: ignore[attr-defined]
