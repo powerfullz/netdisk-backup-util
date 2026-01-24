@@ -1,17 +1,4 @@
-"""netdisk-backup-util 示例入口
-
-本项目的 `openapi_client/` 是通过 OpenAPI Generator 生成的百度网盘（xpan）SDK。
-
-这个脚本演示两件事：
-1) 使用设备码（Device Code）方式登录并获取 access_token/refresh_token
-2) 使用 access_token 上传一个本地文件到百度网盘（precreate -> upload -> create）
-
-使用前请先在根目录 `.env` 填好：
-- BAIDU_APP_KEY
-- BAIDU_SECRET_KEY
-- BAIDU_APP_NAME（上传到 /apps/<APP_NAME>/...）
-
-然后：
+"""netdisk-backup-util
 - 登录：python main.py login
 - 上传：python main.py upload --local demo/uploadtestdata/a.txt --remote a.txt
 """
@@ -27,6 +14,7 @@ from typing import Optional
 from auth_flow import login_device_code, refresh_access_token_if_needed
 from encryption import decrypt_file, load_encryption_password
 from uploader import upload_file
+from watcher import WatchConfig, watch_directory
 
 
 def _try_load_dotenv() -> None:
@@ -45,6 +33,7 @@ class AppConfig:
 	client_secret: str
 	app_name: str
 	token_cache: str
+	watch_dir: Optional[str]
 
 
 def load_config() -> AppConfig:
@@ -54,6 +43,7 @@ def load_config() -> AppConfig:
 	client_secret = (os.getenv("BAIDU_SECRET_KEY") or "").strip()
 	app_name = (os.getenv("BAIDU_APP_NAME") or "").strip()
 	token_cache = (os.getenv("BAIDU_TOKEN_CACHE") or ".token.json").strip()
+	watch_dir = (os.getenv("WATCH_DIR") or "").strip() or None
 
 	missing = [k for k, v in {
 		"BAIDU_APP_KEY": client_id,
@@ -71,6 +61,7 @@ def load_config() -> AppConfig:
 		client_secret=client_secret,
 		app_name=app_name,
 		token_cache=token_cache,
+		watch_dir=watch_dir,
 	)
 
 
@@ -91,6 +82,11 @@ def build_parser() -> argparse.ArgumentParser:
 	p_dec = sub.add_parser("decrypt", help="解密 .encrypted 文件")
 	p_dec.add_argument("--input", required=True, help="输入 .encrypted 文件路径")
 	p_dec.add_argument("--output", help="输出文件路径（默认去掉 .encrypted 或追加 .decrypted）")
+
+	p_watch = sub.add_parser("watch", help="监控目录变化并自动上传")
+	p_watch.add_argument("--dir", help="监听目录（默认读取 .env 中 WATCH_DIR）")
+	p_watch.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
+	p_watch.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
 
 	return p
 
@@ -131,6 +127,25 @@ def main(argv: Optional[list[str]] = None) -> int:
 		output_path = args.output or _default_decrypt_output(args.input)
 		decrypt_file(args.input, output_path, password)
 		print(f"解密完成：{output_path}")
+		return 0
+
+	if args.cmd == "watch":
+		watch_dir = args.dir or (cfg.watch_dir or "")
+		if not watch_dir:
+			raise SystemExit("未设置监听目录：请通过 --dir 或 .env 的 WATCH_DIR 指定")
+		password = load_encryption_password() if args.encrypt else None
+		watch_directory(
+			WatchConfig(
+				app_name=cfg.app_name,
+				client_id=cfg.client_id,
+				client_secret=cfg.client_secret,
+				token_cache=cfg.token_cache,
+				watch_dir=watch_dir,
+				chunk_size=args.chunk_size,
+				encrypt=args.encrypt,
+				password=password,
+			)
+		)
 		return 0
 
 	raise SystemExit("未知命令")

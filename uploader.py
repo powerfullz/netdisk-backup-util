@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import time
 
 import openapi_client
 from openapi_client.api import fileupload_api
@@ -13,6 +14,15 @@ from encryption import (
 	prepare_encryption_meta,
 )
 from utils import compute_block_md5_list, iter_file_chunks, normalize_remote_path
+
+
+def _format_bytes(num: float) -> str:
+	units = ["B", "KB", "MB", "GB", "TB"]
+	idx = 0
+	while num >= 1024 and idx < len(units) - 1:
+		num /= 1024
+		idx += 1
+	return f"{num:.2f}{units[idx]}"
 
 
 def upload_file(
@@ -67,6 +77,14 @@ def upload_file(
 			return pre if isinstance(pre, dict) else {"precreate": str(pre)}
 
 		# upload parts
+		total_chunks = len(md5_list)
+		uploaded_bytes = 0
+		start_ts = time.time()
+		last_print_ts = start_ts
+		print(
+			f"开始上传：{local_path} -> {remote_path} "
+			f"({_format_bytes(size)}, {total_chunks} 分片)"
+		)
 		if encrypt and meta:
 			chunk_iter = iter_encrypted_chunks(local_path, password or "", meta)
 		else:
@@ -83,6 +101,27 @@ def upload_file(
 				"tmpfile",
 				file=bio,
 			)
+			uploaded_bytes += len(chunk)
+			now = time.time()
+			if now - last_print_ts >= 0.2 or idx == total_chunks - 1:
+				elapsed = max(now - start_ts, 0.001)
+				speed = uploaded_bytes / elapsed
+				percent = 100.0 if size <= 0 else uploaded_bytes / size * 100
+				print(
+					f"\r上传中：{idx + 1}/{total_chunks} "
+					f"{_format_bytes(uploaded_bytes)}/{_format_bytes(size)} "
+					f"({percent:.1f}%) "
+					f"{_format_bytes(speed)}/s",
+					end="",
+					flush=True,
+				)
+				last_print_ts = now
+		print("")
+		total_elapsed = max(time.time() - start_ts, 0.001)
+		print(
+			f"上传完成：{_format_bytes(size)}，耗时 {total_elapsed:.2f}s，"
+			f"平均 { _format_bytes(size / total_elapsed) }/s"
+		)
 
 		created = api.xpanfilecreate(
 			access_token,

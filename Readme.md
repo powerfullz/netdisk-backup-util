@@ -32,6 +32,7 @@ Working In Progress....
 - `BAIDU_CLIENT_ID`
 - `BAIDU_CLIENT_SECRET`
 - `BAIDU_APP_NAME`
+- `WATCH_DIR`（可选，目录监控）
 
 关于 `BAIDU_APP_NAME`：
 
@@ -91,6 +92,23 @@ Working In Progress....
 
 - 解密默认输出为去掉 `.encrypted` 的同名文件（若不是该后缀则追加 `.decrypted`）
 - 加密过程与上传分片对齐，避免大文件占用过多内存
+
+## 4.2) 目录监控自动上传（inotify）
+
+准备：在 `.env` 设置监听目录（或用命令行 `--dir` 覆盖）
+
+- `WATCH_DIR`
+
+启动监控：
+
+- `python main.py watch`
+
+说明：
+
+- 新建文件：自动上传
+- 修改文件：自动覆盖（同路径）
+- 删除文件：忽略
+- 远端路径会保持本地相对路径结构，根目录对应 `/apps/<BAIDU_APP_NAME>/...`
 
 ## 5) 常见问题排查
 
