@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import openapi_client
-import time
+from time import sleep
 from openapi_client.api import auth_api
 
 from utils import now_ts, read_json, write_json
@@ -57,11 +57,11 @@ def login_device_code(client_id: str, client_secret: str, token_cache: str, scop
 				body = getattr(e, "body", "") or ""
 				# 常见：authorization_pending / slow_down / expired_token / access_denied
 				if "authorization_pending" in body:
-					time.sleep(interval)
+					sleep(interval)
 					continue
 				if "slow_down" in body:
 					interval += 2
-					time.sleep(interval)
+					sleep(interval)
 					continue
 				raise
 
