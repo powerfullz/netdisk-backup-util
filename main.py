@@ -43,7 +43,7 @@ def load_config() -> AppConfig:
 	client_id = (os.getenv("BAIDU_APP_KEY") or "").strip()
 	client_secret = (os.getenv("BAIDU_SECRET_KEY") or "").strip()
 	app_name = (os.getenv("BAIDU_APP_NAME") or "").strip()
-	token_cache = (os.getenv("BAIDU_TOKEN_CACHE") or ".token.json").strip()
+	token_cache = (os.getenv("BAIDU_TOKEN_CACHE") or "./data/.token.json").strip()
 	watch_dir = (os.getenv("WATCH_DIR") or "").strip() or None
 
 	missing = [k for k, v in {
