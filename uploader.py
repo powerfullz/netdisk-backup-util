@@ -6,7 +6,7 @@ import os
 import time
 
 import openapi_client
-from openapi_client.api import fileupload_api
+from openapi_client.api import filemanager_api, fileupload_api
 
 from encryption import (
 	compute_encrypted_block_md5_list,
@@ -34,6 +34,32 @@ def upload_file(
 	chunk_size: int = 4 * 1024 * 1024,
 	encrypt: bool = False,
 	password: str | None = None,
+	request_timeout: float | tuple[float, float] | None = None,
+) -> dict:
+	return _upload_to_path(
+		app_name,
+		access_token,
+		local_path,
+		remote_path,
+		chunk_size=chunk_size,
+		encrypt=encrypt,
+		password=password,
+		request_timeout=request_timeout,
+		replace_on_conflict=True,
+	)
+
+
+def _upload_to_path(
+	app_name: str,
+	access_token: str,
+	local_path: str,
+	remote_path: str,
+	*,
+	chunk_size: int,
+	encrypt: bool,
+	password: str | None,
+	request_timeout: float | tuple[float, float] | None,
+	replace_on_conflict: bool,
 ) -> dict:
 	if not os.path.isfile(local_path):
 		raise SystemExit(f"本地文件不存在：{local_path}")
@@ -64,6 +90,7 @@ def upload_file(
 			1,
 			block_list_json,
 			rtype=3,
+			_request_timeout=request_timeout,
 		)
 
 		if isinstance(pre, dict) and int(pre.get("errno") or 0) != 0:
@@ -100,6 +127,7 @@ def upload_file(
 				uploadid,
 				"tmpfile",
 				file=bio,
+				_request_timeout=request_timeout,
 			)
 			uploaded_bytes += len(chunk)
 			now = time.time()
@@ -131,6 +159,146 @@ def upload_file(
 			uploadid,
 			block_list_json,
 			rtype=3,
+			_request_timeout=request_timeout,
 		)
 
-		return created
+	if isinstance(created, dict) and int(created.get("errno") or 0) != 0:
+		if replace_on_conflict and _is_conflict_error(created):
+			return _replace_by_temp_upload(
+				app_name,
+				access_token,
+				local_path,
+				remote_path,
+				chunk_size=chunk_size,
+				encrypt=encrypt,
+				password=password,
+				request_timeout=request_timeout,
+			)
+		raise SystemExit(f"create 失败：{created}")
+
+	return created
+
+
+def ensure_remote_dir(
+	app_name: str,
+	access_token: str,
+	remote_dir: str,
+	*,
+	request_timeout: float | tuple[float, float] | None = None,
+) -> dict:
+	remote_path = normalize_remote_path(app_name, remote_dir)
+	block_list_json = json.dumps([], ensure_ascii=False)
+	with openapi_client.ApiClient() as api_client:
+		api = fileupload_api.FileuploadApi(api_client)
+		res = api.xpanfilecreate(
+			access_token,
+			remote_path,
+			1,
+			0,
+			"",
+			block_list_json,
+			rtype=3,
+			_request_timeout=request_timeout,
+		)
+	if isinstance(res, dict):
+		errno = int(res.get("errno") or 0)
+		if errno != 0:
+			msg = str(res.get("errmsg") or res.get("error_msg") or "")
+			if "exist" in msg.lower():
+				return res
+			raise SystemExit(f"创建远端目录失败：{res}")
+	return res if isinstance(res, dict) else {"result": res}
+
+
+def _is_conflict_error(res: dict) -> bool:
+	msg = str(res.get("errmsg") or res.get("error_msg") or "").lower()
+	if any(key in msg for key in ("exist", "duplicate", "dup", "conflict", "already")):
+		return True
+	try:
+		errno = int(res.get("errno") or 0)
+		return errno in {31062, 12, 10}
+	except Exception:
+		return False
+
+
+def _replace_by_temp_upload(
+	app_name: str,
+	access_token: str,
+	local_path: str,
+	remote_path: str,
+	*,
+	chunk_size: int,
+	encrypt: bool,
+	password: str | None,
+	request_timeout: float | tuple[float, float] | None,
+) -> dict:
+	dir_path = os.path.dirname(remote_path)
+	base_name = os.path.basename(remote_path)
+	suffix = int(time.time())
+	temp_name = f".uploading.{base_name}.{suffix}"
+	temp_path = f"{dir_path}/{temp_name}" if dir_path else temp_name
+
+	created = _upload_to_path(
+		app_name,
+		access_token,
+		local_path,
+		temp_path,
+		chunk_size=chunk_size,
+		encrypt=encrypt,
+		password=password,
+		request_timeout=request_timeout,
+		replace_on_conflict=False,
+	)
+
+	_delete_remote_file(access_token, remote_path, request_timeout=request_timeout)
+	_rename_remote_file(access_token, temp_path, base_name, request_timeout=request_timeout)
+	return created
+
+
+def _delete_remote_file(
+	access_token: str,
+	remote_path: str,
+	*,
+	request_timeout: float | tuple[float, float] | None,
+) -> None:
+	with openapi_client.ApiClient() as api_client:
+		api = filemanager_api.FilemanagerApi(api_client)
+		filelist = json.dumps([remote_path], ensure_ascii=False)
+		res = api.filemanagerdelete(
+			access_token,
+			0,
+			filelist,
+			_request_timeout=request_timeout,
+		)
+	if isinstance(res, dict):
+		errno = int(res.get("errno") or 0)
+		if errno != 0:
+			msg = str(res.get("errmsg") or res.get("error_msg") or "").lower()
+			if "not exist" in msg or "no such" in msg:
+				return
+			raise SystemExit(f"删除远端文件失败：{res}")
+
+
+def _rename_remote_file(
+	access_token: str,
+	remote_path: str,
+	new_name: str,
+	*,
+	request_timeout: float | tuple[float, float] | None,
+) -> None:
+	with openapi_client.ApiClient() as api_client:
+		api = filemanager_api.FilemanagerApi(api_client)
+		filelist = json.dumps([
+			{
+				"path": remote_path,
+				"newname": new_name,
+			}
+		], ensure_ascii=False)
+		res = api.filemanagerrename(
+			access_token,
+			0,
+			filelist,
+			_request_timeout=request_timeout,
+		)
+	if isinstance(res, dict) and int(res.get("errno") or 0) != 0:
+		raise SystemExit(f"重命名远端文件失败：{res}")

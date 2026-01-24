@@ -6,6 +6,8 @@ import os
 import time
 from typing import Iterable
 
+DEFAULT_STATE_PATH = "./data/netdisk_backup_state.json"
+
 
 def now_ts() -> int:
 	"""返回当前 Unix 时间戳（秒）。"""
@@ -24,8 +26,15 @@ def read_json(path: str) -> dict:
 		return {}
 
 
+def _ensure_parent_dir(path: str) -> None:
+	parent = os.path.dirname(path)
+	if parent:
+		os.makedirs(parent, exist_ok=True)
+
+
 def write_json(path: str, data: dict) -> None:
 	"""原子写入 JSON 文件（先写临时文件再替换）。"""
+	_ensure_parent_dir(path)
 	tmp = path + ".tmp"
 	with open(tmp, "w", encoding="utf-8") as f:
 		json.dump(data, f, ensure_ascii=False, indent=2)
