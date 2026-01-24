@@ -1,5 +1,7 @@
 ## netdisk-backup-util
 
+Working In Progress....
+
 这个仓库内置了一个通过 OpenAPI Generator 生成的百度网盘（xpan）Python SDK（目录 `openapi_client/`）。
 
 目前提供一个**可直接运行**的示例：
