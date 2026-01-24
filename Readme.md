@@ -18,8 +18,8 @@ Working In Progress....
 
 在百度网盘开放平台创建应用并获取：
 
-- `API Key`（对应本项目 `BAIDU_CLIENT_ID`）
-- `Secret Key`（对应本项目 `BAIDU_CLIENT_SECRET`）
+- `API Key`（对应本项目 `BAIDU_APP_KEY`）
+- `Secret Key`（对应本项目 `BAIDU_SECRET_KEY`）
 
 同时确认你的应用已开通/申请了需要的权限（scope），本示例默认使用：
 
@@ -29,8 +29,8 @@ Working In Progress....
 
 项目根目录已提供 `.env` 占位（不要把真实密钥提交到 git）：
 
-- `BAIDU_CLIENT_ID`
-- `BAIDU_CLIENT_SECRET`
+- `BAIDU_APP_KEY`
+- `BAIDU_SECRET_KEY`
 - `BAIDU_APP_NAME`
 - `WATCH_DIR`（可选，目录监控）
 
@@ -88,9 +88,18 @@ Working In Progress....
 
 - `python main.py decrypt --input a.txt.encrypted`
 
+解密多个文件或目录（递归查找 `.encrypted`）：
+
+- `python main.py decrypt --input a.txt.encrypted b.txt.encrypted /path/to/dir`
+
+解密完成后删除原加密文件：
+
+- `python main.py decrypt --input /path/to/dir --delete-source`
+
 说明：
 
 - 解密默认输出为去掉 `.encrypted` 的同名文件（若不是该后缀则追加 `.decrypted`）
+- `--output` 仅在单文件输入时生效
 - 加密过程与上传分片对齐，避免大文件占用过多内存
 
 ## 4.2) 目录监控自动上传（inotify）

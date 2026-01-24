@@ -37,6 +37,7 @@ class AppConfig:
 
 
 def load_config() -> AppConfig:
+	# 统一从 .env / 环境变量读取配置
 	_try_load_dotenv()
 
 	client_id = (os.getenv("BAIDU_APP_KEY") or "").strip()
@@ -51,6 +52,7 @@ def load_config() -> AppConfig:
 		"BAIDU_APP_NAME": app_name,
 	}.items() if not v]
 	if missing:
+		# 关键配置缺失则直接退出，避免后续流程报错
 		raise SystemExit(
 			"缺少配置：" + ", ".join(missing) + "。\n"
 			"请先在项目根目录 `.env` 填好（或设置同名环境变量）。"
@@ -67,6 +69,7 @@ def load_config() -> AppConfig:
 
 
 def build_parser() -> argparse.ArgumentParser:
+	# 命令行参数定义（多子命令）
 	p = argparse.ArgumentParser(description="百度网盘 xpan SDK 登录与上传示例")
 	sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -79,9 +82,10 @@ def build_parser() -> argparse.ArgumentParser:
 	p_up.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
 	p_up.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
 
-	p_dec = sub.add_parser("decrypt", help="解密 .encrypted 文件")
-	p_dec.add_argument("--input", required=True, help="输入 .encrypted 文件路径")
-	p_dec.add_argument("--output", help="输出文件路径（默认去掉 .encrypted 或追加 .decrypted）")
+	p_dec = sub.add_parser("decrypt", help="解密 .encrypted 文件或目录（支持递归与多输入）")
+	p_dec.add_argument("--input", required=True, nargs="+", help="输入 .encrypted 文件或目录路径（可多个）")
+	p_dec.add_argument("--output", help="输出文件路径（仅在单文件输入时生效）")
+	p_dec.add_argument("--delete-source", action="store_true", help="解密成功后删除原 .encrypted 文件")
 
 	p_watch = sub.add_parser("watch", help="监控目录变化并自动上传")
 	p_watch.add_argument("--dir", help="监听目录（默认读取 .env 中 WATCH_DIR）")
@@ -92,9 +96,35 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _default_decrypt_output(input_path: str) -> str:
+	# 默认解密输出规则：去掉 .encrypted，否则追加 .decrypted
 	if input_path.endswith(".encrypted"):
 		return input_path[: -len(".encrypted")]
 	return input_path + ".decrypted"
+
+
+def _iter_decrypt_files(inputs: list[str]) -> list[str]:
+	# 支持多个输入与目录递归，自动收集 .encrypted 文件
+	files: list[str] = []
+	seen: set[str] = set()
+	for raw_path in inputs:
+		path = os.path.abspath(raw_path)
+		if os.path.isdir(path):
+			# 目录递归：仅处理 .encrypted 文件
+			for root, _, filenames in os.walk(path):
+				for name in filenames:
+					if not name.endswith(".encrypted"):
+						continue
+					full_path = os.path.join(root, name)
+					if full_path not in seen:
+						seen.add(full_path)
+						files.append(full_path)
+		elif os.path.isfile(path):
+			if path not in seen:
+				seen.add(path)
+				files.append(path)
+		else:
+			raise SystemExit(f"输入路径不存在：{raw_path}")
+	return files
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -102,10 +132,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 	cfg = load_config()
 
 	if args.cmd == "login":
+		# 设备码登录并缓存 token
 		login_device_code(cfg.client_id, cfg.client_secret, cfg.token_cache, scope=args.scope)
 		return 0
 
 	if args.cmd == "upload":
+		# 上传单文件（可选加密）
 		access_token = refresh_access_token_if_needed(cfg.client_id, cfg.client_secret, cfg.token_cache)
 		password = load_encryption_password() if args.encrypt else None
 		res = upload_file(
@@ -122,14 +154,24 @@ def main(argv: Optional[list[str]] = None) -> int:
 		return 0
 
 	if args.cmd == "decrypt":
+		# 解密文件/目录（支持多输入），可选删除源文件
 		_try_load_dotenv()
 		password = load_encryption_password()
-		output_path = args.output or _default_decrypt_output(args.input)
-		decrypt_file(args.input, output_path, password)
-		print(f"解密完成：{output_path}")
+		input_files = _iter_decrypt_files(args.input)
+		if not input_files:
+			raise SystemExit("未找到可解密的 .encrypted 文件")
+		if args.output and len(input_files) != 1:
+			raise SystemExit("--output 仅在单文件输入时生效")
+		for input_path in input_files:
+			output_path = args.output or _default_decrypt_output(input_path)
+			decrypt_file(input_path, output_path, password)
+			if args.delete_source:
+				os.remove(input_path)
+			print(f"解密完成：{output_path}")
 		return 0
 
 	if args.cmd == "watch":
+		# 监听目录变化并自动上传
 		watch_dir = args.dir or (cfg.watch_dir or "")
 		if not watch_dir:
 			raise SystemExit("未设置监听目录：请通过 --dir 或 .env 的 WATCH_DIR 指定")
