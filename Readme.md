@@ -32,7 +32,6 @@ Working In Progress....
 - `BAIDU_APP_KEY`
 - `BAIDU_SECRET_KEY`
 - `BAIDU_APP_NAME`
-- `WATCH_DIR`（可选，目录监控）
 
 关于 `BAIDU_APP_NAME`：
 
@@ -113,24 +112,46 @@ Working In Progress....
 
 ## 4.2) 目录监控自动上传（inotify）
 
-准备：在 `.env` 设置监听目录（或用命令行 `--dir` 覆盖）
-
-- `WATCH_DIR`
+准备：使用 JSON 配置文件（推荐）
 
 启动监控：
 
-- `python main.py watch`
+- JSON 配置（默认读取）：`python main.py watch`
+- JSON 配置（显式指定）：`python main.py watch --config backup_plan.json`
+- 单目录（可选）：`python main.py watch --dir D:/Backup/Photos`
+
+JSON 配置示例：
+
+```
+{
+	"watch": [
+		{
+			"local": "D:/Backup/Photos",
+			"remote": "photos",
+			"exclude": ["./photos/thumbnails", "./photos/archive.zip"]
+		},
+		{
+			"local": "D:/Backup/Documents",
+			"remote": "docs",
+			"exclude": ["./docs/tmp", "./docs/archive.zip"]
+		}
+	]
+}
+```
+
+说明：
+
+- `local`：本地目录（必填）
+- `remote`：远端相对路径（可选）。为空时默认使用目录名作为远端根
+- `exclude`：排除路径（可选，支持文件或目录；相对 `local` 的路径）
+- 远端路径会保持本地相对路径结构，根目录对应 `/apps/<BAIDU_APP_NAME>/...`
+- 新建文件：自动上传
+- 修改文件：自动覆盖（同路径）
+- 删除文件：忽略
 
 可选参数：
 
 - `--concurrency`：分片并发上传数（默认 3）。
-
-说明：
-
-- 新建文件：自动上传
-- 修改文件：自动覆盖（同路径）
-- 删除文件：忽略
-- 远端路径会保持本地相对路径结构，根目录对应 `/apps/<BAIDU_APP_NAME>/...`
 
 ## 5) Docker Compose 运行（推荐）
 
@@ -139,6 +160,7 @@ Working In Progress....
 - 在 `.env` 填写：`BAIDU_APP_KEY`、`BAIDU_SECRET_KEY`、`BAIDU_APP_NAME`
 - 如需加密上传，添加 `FILE_ENCRYPTION_PASSWORD`
 - 准备待监控目录（默认挂载 `./watch`）
+ - 根据需要调整 `backup_plan.json`（容器内映射到 `/app/backup_plan.json`）
 
 启动：
 

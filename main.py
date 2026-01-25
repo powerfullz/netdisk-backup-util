@@ -14,8 +14,8 @@ from typing import Optional
 from auth_flow import login_device_code, refresh_access_token_if_needed
 from encryption import decrypt_file
 from uploader import upload_file
-from watcher import WatchConfig, watch_directory
-from utils import load_env
+from watcher import WatchConfig, watch_directory, watch_directories
+from utils import load_env, load_json_config
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,6 @@ class AppConfig:
 	client_secret: str
 	app_name: str
 	token_cache: str
-	watch_dir: Optional[str]
 	encryption_password: Optional[str]
 
 def _try_load_dotenv() -> None:
@@ -44,7 +43,6 @@ def load_config() -> AppConfig:
     client_secret = load_env("BAIDU_SECRET_KEY")
     app_name = load_env("BAIDU_APP_NAME")
     token_cache = load_env("BAIDU_TOKEN_CACHE") or "./data/.token.json"
-    watch_dir = load_env("WATCH_DIR") or None
     encryption_password = load_env("FILE_ENCRYPTION_PASSWORD") or None
 
     missing = [
@@ -68,7 +66,6 @@ def load_config() -> AppConfig:
 		client_secret=client_secret,
 		app_name=app_name,
 		token_cache=token_cache,
-		watch_dir=watch_dir,
 		encryption_password=encryption_password,
 	)
 
@@ -103,7 +100,8 @@ def build_parser() -> argparse.ArgumentParser:
 	p_dec.add_argument("--delete-source", action="store_true", help="解密成功后删除原 .encrypted 文件")
 
 	p_watch = sub.add_parser("watch", help="监控目录变化并自动上传")
-	p_watch.add_argument("--dir", help="监听目录（默认读取 .env 中 WATCH_DIR）")
+	p_watch.add_argument("--dir", help="监听目录（单目录模式）")
+	p_watch.add_argument("--config", help="监听配置文件（JSON），包含本地目录与远端相对路径映射（默认 ./backup_plan.json）")
 	p_watch.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
 	p_watch.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
 	p_watch.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
@@ -141,6 +139,36 @@ def _iter_decrypt_files(inputs: list[str]) -> list[str]:
 		else:
 			raise SystemExit(f"输入路径不存在：{raw_path}")
 	return files
+
+
+def _load_watch_mappings(path: str) -> list[tuple[str, str, tuple[str, ...]]]:
+	data = load_json_config(path)
+	if not data:
+		raise SystemExit(f"配置文件为空或不存在：{path}")
+
+	raw = data.get("watch") if isinstance(data, dict) else data
+	if isinstance(raw, dict):
+		raw = [raw]
+	if not isinstance(raw, list):
+		raise SystemExit("配置格式错误：watch 必须是列表")
+
+	mappings: list[tuple[str, str, tuple[str, ...]]] = []
+	for idx, item in enumerate(raw, start=1):
+		if not isinstance(item, dict):
+			raise SystemExit(f"配置项格式错误：第 {idx} 项不是对象")
+		local = (item.get("local") or item.get("dir") or "").strip()
+		remote = (item.get("remote") or item.get("remote_base") or "").strip()
+		excludes = item.get("exclude") or item.get("excludes") or []
+		if isinstance(excludes, str):
+			excludes = [excludes]
+		if not isinstance(excludes, list):
+			raise SystemExit(f"配置项 exclude 必须是字符串或字符串列表：第 {idx} 项")
+		exclude_list = tuple(str(x).strip() for x in excludes if str(x).strip())
+		if not local:
+			raise SystemExit(f"配置项缺少 local/dir：第 {idx} 项")
+		mappings.append((local, remote, exclude_list))
+
+	return mappings
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -188,23 +216,46 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 	if args.cmd == "watch":
 		# 监听目录变化并自动上传
-		watch_dir = args.dir or (cfg.watch_dir or "")
-		if not watch_dir:
-			raise SystemExit("未设置监听目录：请通过 --dir 或 .env 的 WATCH_DIR 指定")
 		password = _require_encryption_password(cfg) if args.encrypt else None
-		watch_directory(
-			WatchConfig(
-				app_name=cfg.app_name,
-				client_id=cfg.client_id,
-				client_secret=cfg.client_secret,
-				token_cache=cfg.token_cache,
-				watch_dir=watch_dir,
-				chunk_size=args.chunk_size,
-				encrypt=args.encrypt,
-				password=password,
-				async_concurrency=args.concurrency,
+		default_config = os.path.abspath("./backup_plan.json")
+		config_path = args.config or (default_config if os.path.exists(default_config) else "")
+		if config_path:
+			mappings = _load_watch_mappings(config_path)
+			if not mappings:
+				raise SystemExit("配置文件中未找到可监听的目录映射")
+			primary_watch_dir = mappings[0][0]
+			watch_directories(
+				WatchConfig(
+					app_name=cfg.app_name,
+					client_id=cfg.client_id,
+					client_secret=cfg.client_secret,
+					token_cache=cfg.token_cache,
+					watch_dir=primary_watch_dir,
+					chunk_size=args.chunk_size,
+					encrypt=args.encrypt,
+					password=password,
+					async_concurrency=args.concurrency,
+				)
+				,
+				mappings,
 			)
-		)
+		else:
+			watch_dir = args.dir or ""
+			if not watch_dir:
+				raise SystemExit("未设置监听目录：请通过 --dir 指定，或在 ./backup_plan.json 中配置并使用默认读取")
+			watch_directory(
+				WatchConfig(
+					app_name=cfg.app_name,
+					client_id=cfg.client_id,
+					client_secret=cfg.client_secret,
+					token_cache=cfg.token_cache,
+					watch_dir=watch_dir,
+					chunk_size=args.chunk_size,
+					encrypt=args.encrypt,
+					password=password,
+					async_concurrency=args.concurrency,
+				)
+			)
 		return 0
 
 	raise SystemExit("未知命令")

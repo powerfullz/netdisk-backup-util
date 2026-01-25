@@ -1,5 +1,6 @@
 .token.json
 data/
+backup_plan.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -5,9 +5,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env
-    environment:
-      WATCH_DIR: /watch
     volumes:
       - ./data:/app/data
       - ./watch:/watch  # 监控挂载点
+      - ./backup_plan.json:/app/backup_plan.json:ro
     command: ["watch"]

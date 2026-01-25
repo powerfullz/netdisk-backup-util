@@ -12,6 +12,7 @@ __pycache__/
 .env
 .env.example
 .token.json
+backup_plan.json
 data/
 demo/
 openapi_client/__pycache__/

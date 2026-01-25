@@ -31,6 +31,33 @@ def read_json(path: str) -> dict:
 	except Exception:
 		return {}
 
+
+def load_state(path: str) -> dict:
+	"""读取状态文件并保证返回 dict。"""
+	state = read_json(path)
+	return state if isinstance(state, dict) else {}
+
+
+def load_json_config(path: str) -> dict:
+	"""加载 JSON 配置文件；支持顶层 dict 或 list。"""
+	if not path:
+		return {}
+	_, ext = os.path.splitext(path.lower())
+	if ext and ext != ".json":
+		raise SystemExit(f"不支持的配置文件类型：{path}（仅支持 .json）")
+	try:
+		with open(path, "r", encoding="utf-8") as f:
+			data = json.load(f)
+	except FileNotFoundError:
+		return {}
+	except Exception as exc:
+		raise SystemExit(f"读取配置失败：{path} ({exc})") from exc
+	if isinstance(data, dict):
+		return data
+	if isinstance(data, list):
+		return {"watch": data}
+	return {}
+
 def _to_relative_path(root_dir: str, path: str) -> Optional[str]:
 	try:
 		rel_path = os.path.relpath(path, root_dir)
@@ -118,3 +145,13 @@ def normalize_remote_path(app_name: str, remote: str) -> str:
 		return remote
 	# 第三方应用的文件路径通常要求在 /apps/<app-name>/ 下
 	return f"/apps/{app_name}/" + remote.lstrip("/")
+
+
+def is_timeout_error(exc: Exception) -> bool:
+	"""判断异常是否为超时类错误。"""
+	msg = str(exc).lower()
+	if "timeout" in msg or "timed out" in msg:
+		return True
+	if isinstance(exc, TimeoutError):
+		return True
+	return False

@@ -1,0 +1,11 @@
+{
+  "watch": [
+    {
+      "local": "/path/to/local/directory",
+      "remote": "relative/remote/directory",
+      "exclude": [
+        "./path/to/exclude/"
+      ]
+    }
+  ]
+}
