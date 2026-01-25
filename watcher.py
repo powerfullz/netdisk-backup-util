@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import queue
+import signal
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple, Iterator
@@ -22,6 +23,7 @@ from utils import (
     _wait_for_stable_stat,
     _ensure_str_path,
 	is_timeout_error,
+	summarize_api_result,
 )
 
 # 全局刷新令牌线程
@@ -267,6 +269,7 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 	# 创建状态更新队列和停止事件
 	state_queue = queue.Queue()
 	stop_event = threading.Event()
+	contexts: list[HandlerContext] = []
 
 	# 启动后台状态写入线程
 	def state_writer():
@@ -304,6 +307,18 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 	start_token_refresh_thread(cfg.client_id, cfg.client_secret, cfg.token_cache)
 
 	observers = []
+
+	def _handle_stop_signal(signum, frame) -> None:
+		if not stop_event.is_set():
+			print("收到停止信号，正在优雅退出...")
+		stop_event.set()
+
+	try:
+		signal.signal(signal.SIGTERM, _handle_stop_signal)
+		signal.signal(signal.SIGINT, _handle_stop_signal)
+	except Exception:
+		# 某些平台/线程环境下不允许设置信号处理器
+		pass
 	try:
 		for watch_dir, base_remote, excludes in mappings:
 			abs_dir = os.path.abspath(watch_dir)
@@ -327,6 +342,7 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 				base_remote=remote_base,
 				state_queue=state_queue,
 			)
+			contexts.append(ctx)
 			handler = _make_event_handler(ctx)
 			observer = Observer()
 			observer.schedule(handler, abs_dir, recursive=True)
@@ -335,11 +351,25 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 			print(f"开始监听: {abs_dir} -> {remote_base}")
 
 		print("新增或修改文件将触发上传；删除事件将被忽略。")
-		while True:
-			time.sleep(1)
+		while not stop_event.is_set():
+			time.sleep(0.5)
 	except KeyboardInterrupt:
 		print("停止监听。")
+		stop_event.set()
 	finally:
+		# 尝试处理剩余批次
+		for ctx in contexts:
+			try:
+				process_current_batch(ctx)
+			except Exception:
+				pass
+		global _batch_timer
+		if _batch_timer:
+			try:
+				_batch_timer.cancel()
+			except Exception:
+				pass
+			_batch_timer = None
 		for observer in observers:
 			observer.stop()
 		for observer in observers:
@@ -455,7 +485,7 @@ def _initial_full_sync(
 				uploaded_count += 1
 				print(f"已上传: {task.local_path} -> {task.remote_path}")
 				if isinstance(res, dict) and res:
-					print(res)
+					print(f"上传结果：{summarize_api_result(res)}")
 			except Exception as exc:
 				print(f"首次全量上传失败: {task.local_path} ({exc})")
 
@@ -592,7 +622,7 @@ def process_current_batch(ctx: HandlerContext) -> None:
 					ctx.state_queue.put(('UPDATE_STATE', ctx.state.copy()))
 				print(f"已上传: {task.local_path} -> {task.remote_path}")
 				if isinstance(res, dict) and res:
-					print(res)
+					print(f"上传结果：{summarize_api_result(res)}")
 			except Exception as exc:
 				print(f"上传失败: {task.local_path} ({exc})")
 
@@ -641,7 +671,7 @@ def batch_upload_files(cfg: WatchConfig, file_list, state, root_key, state_queue
 					state_queue.put(('UPDATE_STATE', state.copy()))
 				print(f"已上传: {task.local_path} -> {task.remote_path}")
 				if isinstance(res, dict) and res:
-					print(res)
+					print(f"上传结果：{summarize_api_result(res)}")
 			except Exception as exc:
 				print(f"上传失败: {task.local_path} ({exc})")
 

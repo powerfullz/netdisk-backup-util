@@ -15,7 +15,7 @@ from auth_flow import login_device_code, refresh_access_token_if_needed
 from encryption import decrypt_file
 from uploader import upload_file
 from watcher import WatchConfig, watch_directory, watch_directories
-from utils import load_env, load_json_config
+from utils import load_env, load_json_config, summarize_api_result
 
 
 @dataclass(frozen=True)
@@ -195,7 +195,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 			async_concurrency=args.concurrency,
 		)
 		print("上传结果：")
-		print(json.dumps(res, ensure_ascii=False, indent=2) if isinstance(res, dict) else res)
+		print(summarize_api_result(res) if isinstance(res, dict) else res)
 		return 0
 
 	if args.cmd == "decrypt":

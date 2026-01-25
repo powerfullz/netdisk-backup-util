@@ -14,7 +14,7 @@ from encryption import (
 	iter_encrypted_chunks,
 	prepare_encryption_meta,
 )
-from utils import compute_block_md5_list, iter_file_chunks, normalize_remote_path
+from utils import compute_block_md5_list, iter_file_chunks, normalize_remote_path, summarize_api_result
 
 
 def _format_bytes(num: float) -> str:
@@ -191,13 +191,15 @@ def _upload_to_path(
 		)
 
 		if isinstance(pre, dict) and int(pre.get("errno") or 0) != 0:
-			raise SystemExit(f"precreate 失败：{pre}")
+			raise SystemExit(f"precreate 失败：{summarize_api_result(pre)}")
 
 		uploadid = (pre.get("uploadid") if isinstance(pre, dict) else None) or ""
 		if not uploadid:
 			# 某些情况下（例如秒传/已存在）可能直接返回无 uploadid 的结果
-			print("precreate 未返回 uploadid，可能无需上传分片：")
-			print(pre)
+			if isinstance(pre, dict):
+				print(f"precreate 未返回 uploadid，可能无需上传分片：{summarize_api_result(pre)}")
+			else:
+				print("precreate 未返回 uploadid，可能无需上传分片")
 			return pre if isinstance(pre, dict) else {"precreate": str(pre)}
 
 		# upload parts
@@ -286,7 +288,7 @@ def _upload_to_path(
 				request_timeout=request_timeout,
 				async_concurrency=async_concurrency,
 			)
-		raise SystemExit(f"create 失败：{created}")
+			raise SystemExit(f"create 失败：{summarize_api_result(created)}")
 
 	return created
 

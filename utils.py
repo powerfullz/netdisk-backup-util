@@ -155,3 +155,26 @@ def is_timeout_error(exc: Exception) -> bool:
 	if isinstance(exc, TimeoutError):
 		return True
 	return False
+
+
+def summarize_api_result(res: dict) -> str:
+	"""生成精简的 API 返回摘要，避免输出完整 payload。"""
+	if not isinstance(res, dict):
+		return str(res)
+	parts: list[str] = []
+	errno = res.get("errno")
+	errmsg = res.get("errmsg") or res.get("error_msg") or ""
+	path = res.get("path") or res.get("server_filename") or res.get("filename") or ""
+	fs_id = res.get("fs_id") or res.get("file_id") or ""
+	size = res.get("size") or res.get("fs_size") or ""
+	if errno is not None:
+		parts.append(f"errno={errno}")
+	if errmsg:
+		parts.append(f"msg={errmsg}")
+	if path:
+		parts.append(f"path={path}")
+	if fs_id:
+		parts.append(f"fs_id={fs_id}")
+	if size != "":
+		parts.append(f"size={size}")
+	return ", ".join(parts) if parts else "ok"
