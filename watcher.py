@@ -6,7 +6,7 @@ import time
 import queue
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Tuple, Iterator
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -156,6 +156,31 @@ def _is_excluded(rel_path: str, excludes: Tuple[str, ...]) -> bool:
 		if path.startswith(ex + "/"):
 			return True
 	return False
+
+
+def _iter_files_fast(watch_dir: str, excludes: Tuple[str, ...]) -> Iterator[Tuple[str, str]]:
+	stack: list[Tuple[str, str]] = [(watch_dir, "")]
+	while stack:
+		abs_dir, rel_dir = stack.pop()
+		try:
+			with os.scandir(abs_dir) as it:
+				for entry in it:
+					name = entry.name
+					if not name or name in (".", ".."):
+						continue
+					rel_path = f"{rel_dir}/{name}" if rel_dir else name
+					rel_path = rel_path.replace("\\", "/")
+					if entry.is_dir(follow_symlinks=False):
+						if _is_excluded(rel_path, excludes):
+							continue
+						stack.append((entry.path, rel_path))
+						continue
+					if entry.is_file(follow_symlinks=False):
+						if _is_excluded(rel_path, excludes):
+							continue
+						yield entry.path, rel_path
+		except PermissionError:
+			continue
 
 
 def _build_watch_cfg(cfg: WatchConfig, watch_dir: str, excludes: Tuple[str, ...] = ()) -> WatchConfig:
@@ -414,21 +439,14 @@ def _initial_full_sync(
 	
 	# 收集所有需要上传的文件
 	files_to_upload = []
-	for dirpath, _, filenames in os.walk(watch_dir):
-		for name in filenames:
-			local_path = os.path.join(dirpath, name)
-			rel_path = _to_relative_path(watch_dir, local_path)
-			if not rel_path:
-				continue
-			if _is_excluded(rel_path, cfg.exclude):
-				continue
-			stable = _wait_for_stable_stat(local_path)
-			if not stable:
-				continue
-			if _should_skip_upload(state, root_key, rel_path, stable, cfg.encrypt):
-				continue
-			remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
-			files_to_upload.append((local_path, rel_path, stable, remote_rel))
+	for local_path, rel_path in _iter_files_fast(watch_dir, cfg.exclude):
+		stable = _wait_for_stable_stat(local_path)
+		if not stable:
+			continue
+		if _should_skip_upload(state, root_key, rel_path, stable, cfg.encrypt):
+			continue
+		remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
+		files_to_upload.append((local_path, rel_path, stable, remote_rel))
 	
 	# 使用批量上传处理所有文件
 	try:
