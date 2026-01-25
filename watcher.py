@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -11,7 +12,15 @@ from watchdog.observers import Observer
 
 from auth_flow import refresh_access_token_if_needed
 from uploader import ensure_remote_dir, upload_file
-from utils import DEFAULT_STATE_PATH, now_ts, read_json, write_json
+from utils import (
+    DEFAULT_STATE_PATH,
+    now_ts, read_json,
+    write_json,
+    _to_relative_path,
+    _to_remote_relative,
+    _wait_for_stable_stat,
+    _ensure_str_path,
+)
 
 
 @dataclass(frozen=True)
@@ -24,43 +33,11 @@ class WatchConfig:
 	chunk_size: int = 4 * 1024 * 1024
 	encrypt: bool = False
 	password: Optional[str] = None
+	async_concurrency: int = 3
 	state_path: str = DEFAULT_STATE_PATH
 	request_timeout: float = 60.0
 	retry_times: int = 3
 	retry_delay: float = 1.0
-
-
-def _to_relative_path(root_dir: str, path: str) -> Optional[str]:
-	try:
-		rel_path = os.path.relpath(path, root_dir)
-	except ValueError:
-		return None
-	if rel_path.startswith(".."):
-		return None
-	rel_path = rel_path.lstrip("./")
-	return rel_path.replace(os.sep, "/") if rel_path else None
-
-
-def _to_remote_relative(root_dir: str, base_remote: str, path: str) -> Optional[str]:
-	rel_path = _to_relative_path(root_dir, path)
-	if not rel_path:
-		return None
-	return f"{base_remote}/{rel_path}" if base_remote else rel_path
-
-
-def _wait_for_stable_stat(path: str, *, attempts: int = 3, delay: float = 0.3) -> Optional[Tuple[int, int]]:
-	last: Optional[Tuple[int, int]] = None
-	for _ in range(attempts):
-		try:
-			st = os.stat(path)
-		except FileNotFoundError:
-			return None
-		current = (int(st.st_mtime_ns), int(st.st_size))
-		if current == last:
-			return current
-		last = current
-		time.sleep(delay)
-	return last
 
 
 class _UploadEventHandler(FileSystemEventHandler):
@@ -92,7 +69,7 @@ class _UploadEventHandler(FileSystemEventHandler):
 	def _handle_event(self, event: FileSystemEvent) -> None:
 		if event.is_directory:
 			return
-		path = event.src_path
+		path = _ensure_str_path(event.src_path)
 		if not os.path.isfile(path):
 			return
 		rel_path = _to_relative_path(self._cfg.watch_dir, path)
@@ -320,6 +297,7 @@ def _upload_with_retry(
 				encrypt=cfg.encrypt,
 				password=cfg.password,
 				request_timeout=cfg.request_timeout,
+				async_concurrency=cfg.async_concurrency,
 			)
 		except KeyboardInterrupt:
 			print("检测到中断，停止上传。")

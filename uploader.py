@@ -4,6 +4,7 @@ import io
 import json
 import os
 import time
+import asyncio
 
 import openapi_client
 from openapi_client.api import filemanager_api, fileupload_api
@@ -35,6 +36,7 @@ def upload_file(
 	encrypt: bool = False,
 	password: str | None = None,
 	request_timeout: float | tuple[float, float] | None = None,
+	async_concurrency: int = 3,
 ) -> dict:
 	return _upload_to_path(
 		app_name,
@@ -46,7 +48,101 @@ def upload_file(
 		password=password,
 		request_timeout=request_timeout,
 		replace_on_conflict=True,
+		async_concurrency=async_concurrency,
 	)
+
+
+def _upload_part_sync(
+	access_token: str,
+	remote_path: str,
+	uploadid: str,
+	idx: int,
+	chunk: bytes,
+	filename: str,
+	request_timeout: float | tuple[float, float] | None,
+) -> None:
+	with openapi_client.ApiClient() as api_client:
+		api = fileupload_api.FileuploadApi(api_client)
+		bio = io.BytesIO(chunk)
+		# SDK 的 ApiClient 会读取 file_instance.name 来生成 multipart 的 filename
+		bio.name = filename  # type: ignore[attr-defined]
+		api.pcssuperfile2(
+			access_token,
+			str(idx),
+			remote_path,
+			uploadid,
+			"tmpfile",
+			file=bio,
+			_request_timeout=request_timeout,
+		)
+
+
+async def _upload_parts_async(
+	access_token: str,
+	remote_path: str,
+	uploadid: str,
+	chunk_iter,
+	total_chunks: int,
+	size: int,
+	filename: str,
+	request_timeout: float | tuple[float, float] | None,
+	*,
+	async_concurrency: int,
+	start_ts: float,
+	last_print_ts: float,
+) -> None:
+	uploaded_bytes = 0
+	completed_chunks = 0
+	in_flight: set[asyncio.Task[None]] = set()
+	max_in_flight = max(async_concurrency, 1)
+
+	async def _consume_done(done: set[asyncio.Task[None]]) -> None:
+		nonlocal uploaded_bytes, completed_chunks, last_print_ts
+		for task in done:
+			chunk_len = getattr(task, "_chunk_len", 0)
+			task.result()
+			uploaded_bytes += chunk_len
+			completed_chunks += 1
+			now = time.time()
+			if now - last_print_ts >= 0.2 or completed_chunks == total_chunks:
+				elapsed = max(now - start_ts, 0.001)
+				speed = uploaded_bytes / elapsed
+				percent = 100.0 if size <= 0 else uploaded_bytes / size * 100
+				print(
+					f"\r上传中：{completed_chunks}/{total_chunks} "
+					f"{_format_bytes(uploaded_bytes)}/{_format_bytes(size)} "
+					f"({percent:.1f}%) "
+					f"{_format_bytes(speed)}/s",
+					end="",
+					flush=True,
+				)
+				last_print_ts = now
+
+	for idx, chunk in enumerate(chunk_iter):
+		coro = asyncio.to_thread(
+			_upload_part_sync,
+			access_token,
+			remote_path,
+			uploadid,
+			idx,
+			chunk,
+			filename,
+			request_timeout,
+		)
+		task = asyncio.create_task(coro)
+		setattr(task, "_chunk_len", len(chunk))
+		in_flight.add(task)
+
+		if len(in_flight) >= max_in_flight:
+			done, in_flight = await asyncio.wait(
+				in_flight,
+				return_when=asyncio.FIRST_COMPLETED,
+			)
+			await _consume_done(done)
+
+	if in_flight:
+		done, _ = await asyncio.wait(in_flight)
+		await _consume_done(done)
 
 
 def _upload_to_path(
@@ -60,6 +156,7 @@ def _upload_to_path(
 	password: str | None,
 	request_timeout: float | tuple[float, float] | None,
 	replace_on_conflict: bool,
+	async_concurrency: int,
 ) -> dict:
 	if not os.path.isfile(local_path):
 		raise SystemExit(f"本地文件不存在：{local_path}")
@@ -116,34 +213,48 @@ def _upload_to_path(
 			chunk_iter = iter_encrypted_chunks(local_path, password or "", meta)
 		else:
 			chunk_iter = iter_file_chunks(local_path, chunk_size)
-		for idx, chunk in enumerate(chunk_iter):
-			bio = io.BytesIO(chunk)
-			# SDK 的 ApiClient 会读取 file_instance.name 来生成 multipart 的 filename
-			bio.name = os.path.basename(local_path)  # type: ignore[attr-defined]
-			api.pcssuperfile2(
-				access_token,
-				str(idx),
-				remote_path,
-				uploadid,
-				"tmpfile",
-				file=bio,
-				_request_timeout=request_timeout,
-			)
-			uploaded_bytes += len(chunk)
-			now = time.time()
-			if now - last_print_ts >= 0.2 or idx == total_chunks - 1:
-				elapsed = max(now - start_ts, 0.001)
-				speed = uploaded_bytes / elapsed
-				percent = 100.0 if size <= 0 else uploaded_bytes / size * 100
-				print(
-					f"\r上传中：{idx + 1}/{total_chunks} "
-					f"{_format_bytes(uploaded_bytes)}/{_format_bytes(size)} "
-					f"({percent:.1f}%) "
-					f"{_format_bytes(speed)}/s",
-					end="",
-					flush=True,
+		if async_concurrency <= 1:
+			for idx, chunk in enumerate(chunk_iter):
+				_upload_part_sync(
+					access_token,
+					remote_path,
+					uploadid,
+					idx,
+					chunk,
+					os.path.basename(local_path),
+					request_timeout,
 				)
-				last_print_ts = now
+				uploaded_bytes += len(chunk)
+				now = time.time()
+				if now - last_print_ts >= 0.2 or idx == total_chunks - 1:
+					elapsed = max(now - start_ts, 0.001)
+					speed = uploaded_bytes / elapsed
+					percent = 100.0 if size <= 0 else uploaded_bytes / size * 100
+					print(
+						f"\r上传中：{idx + 1}/{total_chunks} "
+						f"{_format_bytes(uploaded_bytes)}/{_format_bytes(size)} "
+						f"({percent:.1f}%) "
+						f"{_format_bytes(speed)}/s",
+						end="",
+						flush=True,
+					)
+					last_print_ts = now
+		else:
+			asyncio.run(
+				_upload_parts_async(
+					access_token,
+					remote_path,
+					uploadid,
+					chunk_iter,
+					total_chunks,
+					size,
+					os.path.basename(local_path),
+					request_timeout,
+					async_concurrency=async_concurrency,
+					start_ts=start_ts,
+					last_print_ts=last_print_ts,
+				)
+			)
 		print("")
 		total_elapsed = max(time.time() - start_ts, 0.001)
 		print(
@@ -173,6 +284,7 @@ def _upload_to_path(
 				encrypt=encrypt,
 				password=password,
 				request_timeout=request_timeout,
+				async_concurrency=async_concurrency,
 			)
 		raise SystemExit(f"create 失败：{created}")
 
@@ -231,6 +343,7 @@ def _replace_by_temp_upload(
 	encrypt: bool,
 	password: str | None,
 	request_timeout: float | tuple[float, float] | None,
+	async_concurrency: int,
 ) -> dict:
 	dir_path = os.path.dirname(remote_path)
 	base_name = os.path.basename(remote_path)
@@ -248,6 +361,7 @@ def _replace_by_temp_upload(
 		password=password,
 		request_timeout=request_timeout,
 		replace_on_conflict=False,
+		async_concurrency=async_concurrency,
 	)
 
 	_delete_remote_file(access_token, remote_path, request_timeout=request_timeout)

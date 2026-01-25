@@ -59,6 +59,10 @@ Working In Progress....
 
 - `python main.py upload --local demo/uploadtestdata/a.txt --remote a.txt`
 
+可选参数：
+
+- `--concurrency`：分片并发上传数（默认 3）。
+
 说明：
 
 - `--local` 是本地文件路径
@@ -71,6 +75,11 @@ Working In Progress....
 1. `xpanfileprecreate`：预上传，得到 `uploadid`
 2. `pcssuperfile2`：按 4MB 分片上传（小文件也按单分片处理）
 3. `xpanfilecreate`：合并分片并创建最终文件
+
+并发说明：
+
+- 并发指**同时上传多个分片**（例如 `--concurrency 3` 表示同一时间最多 3 个分片并行上传）。
+- **不是**“一个分片用多个线程上传”。每个分片对应一次上传请求。
 
 ## 4.1) 加密上传与解密
 
@@ -111,6 +120,10 @@ Working In Progress....
 启动监控：
 
 - `python main.py watch`
+
+可选参数：
+
+- `--concurrency`：分片并发上传数（默认 3）。
 
 说明：
 

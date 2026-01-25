@@ -3,8 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import time
-from typing import Iterable
+from typing import Iterable, Optional, Tuple
 
 DEFAULT_STATE_PATH = "./data/netdisk_backup_state.json"
 
@@ -30,15 +31,47 @@ def read_json(path: str) -> dict:
 	except Exception:
 		return {}
 
-
-def _try_load_dotenv() -> None:
-	"""可选加载 .env（推荐）；若未安装 python-dotenv 则忽略。"""
+def _to_relative_path(root_dir: str, path: str) -> Optional[str]:
 	try:
-		from dotenv import load_dotenv  # type: ignore
+		rel_path = os.path.relpath(path, root_dir)
+	except ValueError:
+		return None
+	if rel_path.startswith(".."):
+		return None
+	rel_path = rel_path.lstrip("./")
+	return rel_path.replace(os.sep, "/") if rel_path else None
 
-		load_dotenv()
-	except Exception:
-		return
+
+def _to_remote_relative(root_dir: str, base_remote: str, path: str) -> Optional[str]:
+	rel_path = _to_relative_path(root_dir, path)
+	if not rel_path:
+		return None
+	return f"{base_remote}/{rel_path}" if base_remote else rel_path
+
+
+def _wait_for_stable_stat(path: str, *, attempts: int = 3, delay: float = 0.3) -> Optional[Tuple[int, int]]:
+	last: Optional[Tuple[int, int]] = None
+	for _ in range(attempts):
+		try:
+			st = os.stat(path)
+		except FileNotFoundError:
+			return None
+		current = (int(st.st_mtime_ns), int(st.st_size))
+		if current == last:
+			return current
+		last = current
+		time.sleep(delay)
+	return last
+
+
+def _ensure_str_path(
+	path: str | bytes | bytearray | memoryview | os.PathLike[str] | os.PathLike[bytes],
+) -> str:
+	path = os.fspath(path)
+	if isinstance(path, str):
+		return path
+	# watchdog may provide bytes/bytearray/memoryview; normalize to bytes then decode
+	return bytes(path).decode(encoding=sys.getfilesystemencoding(), errors="surrogateescape")
 
 
 def _ensure_parent_dir(path: str) -> None:

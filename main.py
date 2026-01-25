@@ -15,7 +15,7 @@ from auth_flow import login_device_code, refresh_access_token_if_needed
 from encryption import decrypt_file
 from uploader import upload_file
 from watcher import WatchConfig, watch_directory
-from utils import load_env, _try_load_dotenv
+from utils import load_env
 
 
 @dataclass(frozen=True)
@@ -26,6 +26,14 @@ class AppConfig:
 	token_cache: str
 	watch_dir: Optional[str]
 	encryption_password: Optional[str]
+
+def _try_load_dotenv() -> None:
+	"""尝试加载项目根目录的 .env 文件（如果存在且安装了 python-dotenv）。"""
+	try:
+		from dotenv import load_dotenv  # type: ignore
+		load_dotenv()
+	except Exception:
+		return
 
 
 def load_config() -> AppConfig:
@@ -87,6 +95,7 @@ def build_parser() -> argparse.ArgumentParser:
 	p_up.add_argument("--remote", required=True, help="网盘路径：绝对路径或相对 app 根路径")
 	p_up.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
 	p_up.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
+	p_up.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
 
 	p_dec = sub.add_parser("decrypt", help="解密 .encrypted 文件或目录（支持递归与多输入）")
 	p_dec.add_argument("--input", required=True, nargs="+", help="输入 .encrypted 文件或目录路径（可多个）")
@@ -97,6 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
 	p_watch.add_argument("--dir", help="监听目录（默认读取 .env 中 WATCH_DIR）")
 	p_watch.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
 	p_watch.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
+	p_watch.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
 
 	return p
 
@@ -154,6 +164,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 			chunk_size=args.chunk_size,
 			encrypt=args.encrypt,
 			password=password,
+			async_concurrency=args.concurrency,
 		)
 		print("上传结果：")
 		print(json.dumps(res, ensure_ascii=False, indent=2) if isinstance(res, dict) else res)
@@ -191,6 +202,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 				chunk_size=args.chunk_size,
 				encrypt=args.encrypt,
 				password=password,
+				async_concurrency=args.concurrency,
 			)
 		)
 		return 0
