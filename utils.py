@@ -14,6 +14,11 @@ def now_ts() -> int:
 	return int(time.time())
 
 
+def load_env(name: str) -> str:
+	"""加载环境变量并去除首尾空白；不存在时返回空字符串。"""
+	return (os.getenv(name) or "").strip()
+
+
 def read_json(path: str) -> dict:
 	"""读取 JSON 文件并返回 dict；失败时返回空 dict。"""
 	try:
@@ -24,6 +29,16 @@ def read_json(path: str) -> dict:
 		return {}
 	except Exception:
 		return {}
+
+
+def _try_load_dotenv() -> None:
+	"""可选加载 .env（推荐）；若未安装 python-dotenv 则忽略。"""
+	try:
+		from dotenv import load_dotenv  # type: ignore
+
+		load_dotenv()
+	except Exception:
+		return
 
 
 def _ensure_parent_dir(path: str) -> None:

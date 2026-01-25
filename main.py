@@ -15,16 +15,7 @@ from auth_flow import login_device_code, refresh_access_token_if_needed
 from encryption import decrypt_file
 from uploader import upload_file
 from watcher import WatchConfig, watch_directory
-
-
-def _try_load_dotenv() -> None:
-	"""可选加载 .env（推荐）；若未安装 python-dotenv 则忽略。"""
-	try:
-		from dotenv import load_dotenv  # type: ignore
-
-		load_dotenv()
-	except Exception:
-		return
+from utils import load_env, _try_load_dotenv
 
 
 @dataclass(frozen=True)
@@ -41,12 +32,12 @@ def load_config() -> AppConfig:
     # 统一从 .env / 环境变量读取配置
     _try_load_dotenv()
 
-    client_id = (os.getenv("BAIDU_APP_KEY") or "").strip()
-    client_secret = (os.getenv("BAIDU_SECRET_KEY") or "").strip()
-    app_name = (os.getenv("BAIDU_APP_NAME") or "").strip()
-    token_cache = (os.getenv("BAIDU_TOKEN_CACHE") or "./data/.token.json").strip()
-    watch_dir = (os.getenv("WATCH_DIR") or "").strip() or None
-    encryption_password = (os.getenv("FILE_ENCRYPTION_PASSWORD") or "").strip() or None
+    client_id = load_env("BAIDU_APP_KEY")
+    client_secret = load_env("BAIDU_SECRET_KEY")
+    app_name = load_env("BAIDU_APP_NAME")
+    token_cache = load_env("BAIDU_TOKEN_CACHE") or "./data/.token.json"
+    watch_dir = load_env("WATCH_DIR") or None
+    encryption_password = load_env("FILE_ENCRYPTION_PASSWORD") or None
 
     missing = [
         k
