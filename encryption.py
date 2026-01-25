@@ -7,8 +7,6 @@ from dataclasses import dataclass
 from typing import BinaryIO, Iterable
 from Crypto.Cipher import AES
 
-# 密码通过环境变量注入，避免硬编码与泄露
-ENCRYPTION_PASSWORD_ENV = "FILE_ENCRYPTION_PASSWORD"
 
 # 加密文件头部格式常量：magic + version + salt + nonce + chunk_size + original_size
 ENCRYPTED_MAGIC = b"NDBKUP01"
@@ -28,18 +26,6 @@ class EncryptionMeta:
 	chunk_size: int
 	original_size: int
 	header: bytes
-
-
-def load_encryption_password() -> str:
-	"""从环境变量读取加密密码。"""
-	password = (os.getenv(ENCRYPTION_PASSWORD_ENV) or "").strip()
-	if not password:
-		raise SystemExit(
-			f"缺少加密密码，请设置环境变量 {ENCRYPTION_PASSWORD_ENV}（或写入 .env）。"
-		)
-	return password
-
-
 def _derive_aes128_key(password: str, salt: bytes) -> bytes:
 	"""使用 PBKDF2-HMAC-SHA256 从口令派生 128-bit 密钥。
 

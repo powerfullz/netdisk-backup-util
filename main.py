@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from auth_flow import login_device_code, refresh_access_token_if_needed
-from encryption import decrypt_file, load_encryption_password
+from encryption import decrypt_file
 from uploader import upload_file
 from watcher import WatchConfig, watch_directory
 
@@ -34,38 +34,53 @@ class AppConfig:
 	app_name: str
 	token_cache: str
 	watch_dir: Optional[str]
+	encryption_password: Optional[str]
 
 
 def load_config() -> AppConfig:
-	# 统一从 .env / 环境变量读取配置
-	_try_load_dotenv()
+    # 统一从 .env / 环境变量读取配置
+    _try_load_dotenv()
 
-	client_id = (os.getenv("BAIDU_APP_KEY") or "").strip()
-	client_secret = (os.getenv("BAIDU_SECRET_KEY") or "").strip()
-	app_name = (os.getenv("BAIDU_APP_NAME") or "").strip()
-	token_cache = (os.getenv("BAIDU_TOKEN_CACHE") or "./data/.token.json").strip()
-	watch_dir = (os.getenv("WATCH_DIR") or "").strip() or None
+    client_id = (os.getenv("BAIDU_APP_KEY") or "").strip()
+    client_secret = (os.getenv("BAIDU_SECRET_KEY") or "").strip()
+    app_name = (os.getenv("BAIDU_APP_NAME") or "").strip()
+    token_cache = (os.getenv("BAIDU_TOKEN_CACHE") or "./data/.token.json").strip()
+    watch_dir = (os.getenv("WATCH_DIR") or "").strip() or None
+    encryption_password = (os.getenv("FILE_ENCRYPTION_PASSWORD") or "").strip() or None
 
-	missing = [k for k, v in {
-		"BAIDU_APP_KEY": client_id,
-		"BAIDU_SECRET_KEY": client_secret,
-		"BAIDU_APP_NAME": app_name,
-	}.items() if not v]
-	if missing:
-		# 关键配置缺失则直接退出，避免后续流程报错
-		raise SystemExit(
+    missing = [
+        k
+        for k, v in {
+            "BAIDU_APP_KEY": client_id,
+            "BAIDU_SECRET_KEY": client_secret,
+            "BAIDU_APP_NAME": app_name,
+        }.items()
+        if not v
+    ]
+    if missing:
+        # 关键配置缺失则直接退出，避免后续流程报错
+        raise SystemExit(
 			"缺少配置：" + ", ".join(missing) + "。\n"
 			"请先在项目根目录 `.env` 填好（或设置同名环境变量）。"
 		)
 
-	return AppConfig(
+    return AppConfig(
 		client_id=client_id,
 		client_secret=client_secret,
 		app_name=app_name,
 		token_cache=token_cache,
 		watch_dir=watch_dir,
+		encryption_password=encryption_password,
 	)
 
+
+def _require_encryption_password(cfg: AppConfig) -> str:
+    password = (cfg.encryption_password or "").strip()
+    if not password:
+        raise SystemExit(
+            f"缺少加密密码，请设置环境变量 FILE_ENCRYPTION_PASSWORD（或写入 .env）。"
+        )
+    return password
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -139,7 +154,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 	if args.cmd == "upload":
 		# 上传单文件（可选加密）
 		access_token = refresh_access_token_if_needed(cfg.client_id, cfg.client_secret, cfg.token_cache)
-		password = load_encryption_password() if args.encrypt else None
+		password = _require_encryption_password(cfg) if args.encrypt else None
 		res = upload_file(
 			cfg.app_name,
 			access_token,
@@ -155,8 +170,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 	if args.cmd == "decrypt":
 		# 解密文件/目录（支持多输入），可选删除源文件
-		_try_load_dotenv()
-		password = load_encryption_password()
+		password = _require_encryption_password(cfg)
 		input_files = _iter_decrypt_files(args.input)
 		if not input_files:
 			raise SystemExit("未找到可解密的 .encrypted 文件")
@@ -175,7 +189,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 		watch_dir = args.dir or (cfg.watch_dir or "")
 		if not watch_dir:
 			raise SystemExit("未设置监听目录：请通过 --dir 或 .env 的 WATCH_DIR 指定")
-		password = load_encryption_password() if args.encrypt else None
+		password = _require_encryption_password(cfg) if args.encrypt else None
 		watch_directory(
 			WatchConfig(
 				app_name=cfg.app_name,
@@ -195,4 +209,3 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 if __name__ == "__main__":
 	raise SystemExit(main())
-
