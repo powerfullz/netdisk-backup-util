@@ -1,0 +1,13 @@
+services:
+  netdisk-backup:
+    build: .
+    image: netdisk-backup-util:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      WATCH_DIR: /watch
+    volumes:
+      - ./data:/app/data
+      - ./watch:/watch  # 监控挂载点
+    command: ["watch"]

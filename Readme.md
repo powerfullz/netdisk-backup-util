@@ -132,7 +132,34 @@ Working In Progress....
 - 删除文件：忽略
 - 远端路径会保持本地相对路径结构，根目录对应 `/apps/<BAIDU_APP_NAME>/...`
 
-## 5) 常见问题排查
+## 5) Docker Compose 运行（推荐）
+
+准备：
+
+- 在 `.env` 填写：`BAIDU_APP_KEY`、`BAIDU_SECRET_KEY`、`BAIDU_APP_NAME`
+- 如需加密上传，添加 `FILE_ENCRYPTION_PASSWORD`
+- 准备待监控目录（默认挂载 `./watch`）
+
+启动：
+
+- `docker compose up -d`
+
+查看日志：
+
+- `docker compose logs -f`
+
+停止：
+
+- `docker compose down`
+
+说明：
+
+- 容器工作目录为 `/app`
+- `./data` 会挂载到 `/app/data`，token 与状态文件可持久化
+- 监控目录挂载到 `/watch`（可在 `docker-compose.yml` 调整）
+- 如需加密上传，将 `docker-compose.yml` 的 `command` 改为 `["watch", "--encrypt"]`
+
+## 6) 常见问题排查
 
 ### 401 / invalid_access_token
 

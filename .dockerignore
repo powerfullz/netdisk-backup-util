@@ -1,0 +1,17 @@
+.git
+.gitignore
+.venv
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.swp
+*.swo
+*.log
+.env
+.env.example
+.token.json
+data/
+demo/
+openapi_client/__pycache__/
