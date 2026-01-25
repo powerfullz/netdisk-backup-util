@@ -4,7 +4,7 @@ import os
 import threading
 import time
 import queue
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple, Iterator
 
@@ -436,26 +436,37 @@ def _initial_full_sync(
 		return
 
 	print(f"开始首次全量备份: {watch_dir}")
-	
-	# 收集所有需要上传的文件
-	files_to_upload = []
-	for local_path, rel_path in _iter_files_fast(watch_dir, cfg.exclude):
-		stable = _wait_for_stable_stat(local_path)
-		if not stable:
-			continue
-		if _should_skip_upload(state, root_key, rel_path, stable, cfg.encrypt):
-			continue
-		remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
-		files_to_upload.append((local_path, rel_path, stable, remote_rel))
-	
-	# 使用批量上传处理所有文件
+
+	# 边遍历边提交上传任务，避免一次性收集全部文件
 	try:
-		if files_to_upload:
-			print(f"准备上传 {len(files_to_upload)} 个文件")
-			
-			# 准备上传任务
-			upload_tasks = []
-			for local_path, rel_path, stable, remote_rel in files_to_upload:
+		pending = set()
+		lock = threading.Lock()
+		max_workers = max(cfg.async_concurrency, 1)
+		max_pending = max_workers * 4
+		uploaded_count = 0
+		
+		def _handle_future(fut, task: UploadTask) -> None:
+			nonlocal uploaded_count
+			try:
+				res = fut.result()
+				with lock:
+					_update_state(state, root_key, task.rel_path, task.stable_info, task.encrypt)
+					state_queue.put(('UPDATE_STATE', state.copy()))
+				uploaded_count += 1
+				print(f"已上传: {task.local_path} -> {task.remote_path}")
+				if isinstance(res, dict) and res:
+					print(res)
+			except Exception as exc:
+				print(f"首次全量上传失败: {task.local_path} ({exc})")
+
+		with ThreadPoolExecutor(max_workers=max_workers) as executor:
+			for local_path, rel_path in _iter_files_fast(watch_dir, cfg.exclude):
+				stable = _wait_for_stable_stat(local_path)
+				if not stable:
+					continue
+				if _should_skip_upload(state, root_key, rel_path, stable, cfg.encrypt):
+					continue
+				remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
 				task = UploadTask(
 					local_path=local_path,
 					remote_path=remote_rel,
@@ -465,27 +476,23 @@ def _initial_full_sync(
 					timestamp=time.time(),
 					event_type='created'
 				)
-				upload_tasks.append(task)
-			
-			# 使用线程池并发上传
-			with ThreadPoolExecutor(max_workers=min(len(upload_tasks), cfg.async_concurrency)) as executor:
-				future_to_task = {
-					executor.submit(_upload_single_file_with_retry, cfg, access_token, task): task
-					for task in upload_tasks
-				}
-			
-			for future in as_completed(future_to_task):
-				task = future_to_task[future]
-				try:
-					res = future.result()
-					with threading.Lock():  # 使用临时锁
-						_update_state(state, root_key, task.rel_path, task.stable_info, task.encrypt)
-						state_queue.put(('UPDATE_STATE', state.copy()))
-					print(f"已上传: {task.local_path} -> {task.remote_path}")
-					if isinstance(res, dict) and res:
-						print(res)
-				except Exception as exc:
-					print(f"首次全量上传失败: {task.local_path} ({exc})")
+				fut = executor.submit(_upload_single_file_with_retry, cfg, access_token, task)
+				pending.add((fut, task))
+				if len(pending) >= max_pending:
+					done, _ = wait([p[0] for p in pending], return_when=FIRST_COMPLETED)
+					for done_fut in done:
+						for item in list(pending):
+							if item[0] is done_fut:
+								pending.remove(item)
+								_handle_future(done_fut, item[1])
+								break
+
+			for fut, task in list(pending):
+				_handle_future(fut, task)
+			pending.clear()
+
+		if uploaded_count:
+			print(f"首次全量上传完成，共上传 {uploaded_count} 个文件")
 	except KeyboardInterrupt:
 		print("检测到中断，停止首次全量上传。")
 		raise
