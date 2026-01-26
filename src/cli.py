@@ -88,6 +88,13 @@ def _require_encryption_password(cfg: AppConfig) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
+	# 尝试从环境变量读取默认分片大小
+	env_chunk_size = load_env("CHUNK_SIZE")
+	try:
+		default_chunk_size = int(env_chunk_size) if env_chunk_size else 4 * 1024 * 1024
+	except ValueError:
+		default_chunk_size = 4 * 1024 * 1024
+
 	# 命令行参数定义（多子命令）
 	p = argparse.ArgumentParser(description="百度网盘 xpan SDK 登录与上传示例")
 	sub = p.add_subparsers(dest="cmd", required=True)
@@ -98,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
 	p_up = sub.add_parser("upload", help="上传单个文件")
 	p_up.add_argument("--local", required=True, help="本地文件路径")
 	p_up.add_argument("--remote", required=True, help="网盘路径：绝对路径或相对 app 根路径")
-	p_up.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
+	p_up.add_argument("--chunk-size", type=int, default=default_chunk_size, help=f"分片大小（默认 {default_chunk_size/1024/1024:.1f}MB）")
 	p_up.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
 	p_up.add_argument("--encrypt-filename", action="store_true", help="启用文件名及路径加密")
 	p_up.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
@@ -111,7 +118,7 @@ def build_parser() -> argparse.ArgumentParser:
 	p_watch = sub.add_parser("watch", help="监控目录变化并自动上传")
 	p_watch.add_argument("--dir", help="监听目录（单目录模式）")
 	p_watch.add_argument("--config", help="监听配置文件（JSON），包含本地目录与远端相对路径映射（默认 ./backup_plan.json）")
-	p_watch.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
+	p_watch.add_argument("--chunk-size", type=int, default=default_chunk_size, help=f"分片大小（默认 {default_chunk_size/1024/1024:.1f}MB）")
 	p_watch.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
 	p_watch.add_argument("--encrypt-filename", action="store_true", help="启用文件名及路径加密")
 	p_watch.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
@@ -119,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
 	p_retry = sub.add_parser("retry-failed", help="重新上传失败的项目（从 JSON 记录中读取）")
 	p_retry.add_argument("--file", default=DEFAULT_FAILED_UPLOADS_PATH, help="失败记录 JSON 路径（默认 ./data/failed_uploads.json）")
 	p_retry.add_argument("--limit", type=int, default=0, help="限制重试条目数量（默认 0 表示不限）")
-	p_retry.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
+	p_retry.add_argument("--chunk-size", type=int, default=default_chunk_size, help=f"分片大小（默认 {default_chunk_size/1024/1024:.1f}MB）")
 	p_retry.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
 
 	p_check = sub.add_parser("check", help="校验本地与远端一致性（仅对账，不上传）")
@@ -129,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
 	p_check.add_argument("--checksum", action="store_true", help="启用 checksum 对账（优先使用远端 md5）")
 	p_check.add_argument("--encrypt", action="store_true", help="按加密上传的文件名规则校验（会匹配 .encrypted）")
 	p_check.add_argument("--encrypt-filename", action="store_true", help="按文件名加密规则校验")
-	p_check.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
+	p_check.add_argument("--chunk-size", type=int, default=default_chunk_size, help=f"分片大小（默认 {default_chunk_size/1024/1024:.1f}MB）")
 
 	return p
 
