@@ -274,30 +274,32 @@ async def _upload_parts_async(
 ) -> None:
 	uploaded_bytes = 0
 	completed_chunks = 0
+	last_print_percent = 0.0
 	in_flight: set[asyncio.Task[None]] = set()
 	max_in_flight = max(async_concurrency, 1)
 
-	async def _consume_done(done: set[asyncio.Task[None]]) -> None:
-		nonlocal uploaded_bytes, completed_chunks, last_print_ts
+		async def _consume_done(done: set[asyncio.Task[None]]) -> None:
+		nonlocal uploaded_bytes, completed_chunks, last_print_ts, last_print_percent
 		for task in done:
 			chunk_len = getattr(task, "_chunk_len", 0)
 			task.result()
 			uploaded_bytes += chunk_len
 			completed_chunks += 1
 			now = time.time()
-			if now - last_print_ts >= 0.2 or completed_chunks == total_chunks:
+			
+			percent = 100.0 if size <= 0 else uploaded_bytes / size * 100
+			if completed_chunks == total_chunks or (now - last_print_ts >= 20.0) or (percent - last_print_percent >= 10.0):
 				elapsed = max(now - start_ts, 0.001)
 				speed = uploaded_bytes / elapsed
-				percent = 100.0 if size <= 0 else uploaded_bytes / size * 100
 				print(
-					f"\r上传中：{completed_chunks}/{total_chunks} "
+					f"[{filename}] 上传中: {completed_chunks}/{total_chunks} "
 					f"{_format_bytes(uploaded_bytes)}/{_format_bytes(size)} "
 					f"({percent:.1f}%) "
 					f"{_format_bytes(speed)}/s",
-					end="",
 					flush=True,
 				)
 				last_print_ts = now
+				last_print_percent = percent
 
 	for idx, chunk in enumerate(chunk_iter):
 		coro = asyncio.to_thread(
@@ -405,6 +407,7 @@ def _upload_to_path(
 		else:
 			chunk_iter = iter_file_chunks(local_path, chunk_size)
 		if async_concurrency <= 1:
+			last_print_percent = 0.0
 			for idx, chunk in enumerate(chunk_iter):
 				_upload_part_sync(
 					access_token,
@@ -417,19 +420,19 @@ def _upload_to_path(
 				)
 				uploaded_bytes += len(chunk)
 				now = time.time()
-				if now - last_print_ts >= 0.2 or idx == total_chunks - 1:
+				percent = 100.0 if size <= 0 else uploaded_bytes / size * 100
+				if idx == total_chunks - 1 or (now - last_print_ts >= 20.0) or (percent - last_print_percent >= 10.0):
 					elapsed = max(now - start_ts, 0.001)
 					speed = uploaded_bytes / elapsed
-					percent = 100.0 if size <= 0 else uploaded_bytes / size * 100
 					print(
-						f"\r上传中：{idx + 1}/{total_chunks} "
+						f"[{os.path.basename(local_path)}] 上传中: {idx + 1}/{total_chunks} "
 						f"{_format_bytes(uploaded_bytes)}/{_format_bytes(size)} "
 						f"({percent:.1f}%) "
 						f"{_format_bytes(speed)}/s",
-						end="",
 						flush=True,
 					)
 					last_print_ts = now
+					last_print_percent = percent
 		else:
 			asyncio.run(
 				_upload_parts_async(
@@ -449,7 +452,8 @@ def _upload_to_path(
 		print("")
 		total_elapsed = max(time.time() - start_ts, 0.001)
 		print(
-			f"上传完成：{_format_bytes(size)}，耗时 {total_elapsed:.2f}s，"
+			f"[{os.path.basename(local_path)}] 上传完成：{_format_bytes(size)}，"
+			f"耗时 {total_elapsed:.2f}s，"
 			f"平均 { _format_bytes(size / total_elapsed) }/s"
 		)
 

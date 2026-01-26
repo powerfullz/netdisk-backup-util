@@ -6,7 +6,7 @@ import time
 import queue
 import signal
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple, Iterator
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
@@ -105,10 +105,7 @@ class WatchConfig:
 	batch_delay: float = 2.0  # 批量上传延迟（秒）
 
 
-# 全局上传任务队列和线程池
-_batch_timer = None
-_pending_events: Dict[str, UploadTask] = {}
-_last_event_time: Dict[str, float] = {}
+# 全局失败日志锁
 _failed_log_lock = threading.Lock()
 
 
@@ -171,6 +168,9 @@ class HandlerContext:
 	root_key: str
 	base_remote: str
 	state_queue: queue.Queue
+	pending_events: Dict[str, UploadTask] = field(default_factory=dict)
+	last_event_time: Dict[str, float] = field(default_factory=dict)
+	batch_timer: Optional[threading.Timer] = None
 
 
 def _handle_event(ctx: HandlerContext, event: FileSystemEvent) -> None:
@@ -328,16 +328,13 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 		# 尝试处理剩余批次
 		for ctx in contexts:
 			try:
+				if ctx.batch_timer:
+					ctx.batch_timer.cancel()
+					ctx.batch_timer = None
 				process_current_batch(ctx)
 			except Exception:
 				pass
-		global _batch_timer
-		if _batch_timer:
-			try:
-				_batch_timer.cancel()
-			except Exception:
-				pass
-			_batch_timer = None
+
 		for observer in observers:
 			observer.stop()
 		for observer in observers:
@@ -519,10 +516,9 @@ def _initial_full_sync(
 
 def _add_to_batch_upload(ctx: HandlerContext, path: str, rel_path: str, stable: Tuple[int, int], event_type: str = 'modified') -> None:
 	"""将上传任务添加到批处理队列"""
-	global _pending_events, _last_event_time
 	
 	# 更新最后事件时间
-	_last_event_time[path] = time.time()
+	ctx.last_event_time[path] = time.time()
 	
 	# 创建上传任务
 	rel_remote = to_remote_relative(ctx.cfg.watch_dir, ctx.base_remote, path)
@@ -530,7 +526,7 @@ def _add_to_batch_upload(ctx: HandlerContext, path: str, rel_path: str, stable: 
 		return
 	
 	# 更新待处理事件
-	_pending_events[path] = UploadTask(
+	ctx.pending_events[path] = UploadTask(
 		local_path=path,
 		remote_base=ctx.base_remote,
 		remote_rel=rel_path,
@@ -542,32 +538,29 @@ def _add_to_batch_upload(ctx: HandlerContext, path: str, rel_path: str, stable: 
 	)
 	
 	# 如果已经有计时器，则重置它；否则启动新的计时器
-	global _batch_timer
-	if _batch_timer:
-		_batch_timer.cancel()
+	if ctx.batch_timer:
+		ctx.batch_timer.cancel()
 	
 	def process_batch():
-		global _pending_events
 		process_current_batch(ctx)
 	
 	_cfg = ctx.cfg
-	_batch_timer = threading.Timer(_cfg.batch_delay, process_batch)
-	_batch_timer.start()
+	ctx.batch_timer = threading.Timer(_cfg.batch_delay, process_batch)
+	ctx.batch_timer.start()
 
 
 def process_current_batch(ctx: HandlerContext) -> None:
 	"""处理当前批次的上传任务"""
-	global _pending_events
 	
-	if not _pending_events:
+	if not ctx.pending_events:
 		return
 	
 	# 过滤掉最近有更新的文件
 	current_time = time.time()
 	cfg = ctx.cfg
 	valid_events = {
-		path: task for path, task in _pending_events.items()
-		if current_time - _last_event_time.get(path, 0) >= cfg.batch_delay
+		path: task for path, task in ctx.pending_events.items()
+		if current_time - ctx.last_event_time.get(path, 0) >= cfg.batch_delay
 	}
 	
 	if not valid_events:
@@ -575,7 +568,7 @@ def process_current_batch(ctx: HandlerContext) -> None:
 	
 	# 清空待处理事件队列中已处理的事件
 	for path in valid_events.keys():
-		_pending_events.pop(path, None)
+		ctx.pending_events.pop(path, None)
 	
 	# 准备批量上传任务
 	upload_tasks = list(valid_events.values())
