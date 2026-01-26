@@ -242,20 +242,47 @@ def _upload_part_sync(
 	filename: str,
 	request_timeout: float | tuple[float, float] | None,
 ) -> None:
-	with openapi_client.ApiClient() as api_client:
-		api = fileupload_api.FileuploadApi(api_client)
-		bio = io.BytesIO(chunk)
-		# SDK 的 ApiClient 会读取 file_instance.name 来生成 multipart 的 filename
-		bio.name = filename  # type: ignore[attr-defined]
-		api.pcssuperfile2(
-			access_token,
-			str(idx),
-			remote_path,
-			uploadid,
-			"tmpfile",
-			file=bio,
-			_request_timeout=request_timeout,
-		)
+	max_retries = 5
+	last_exception = None
+
+	for attempt in range(1, max_retries + 1):
+		try:
+			with openapi_client.ApiClient() as api_client:
+				api = fileupload_api.FileuploadApi(api_client)
+				bio = io.BytesIO(chunk)
+				# SDK 的 ApiClient 会读取 file_instance.name 来生成 multipart 的 filename
+				bio.name = filename  # type: ignore[attr-defined]
+				api.pcssuperfile2(
+					access_token,
+					str(idx),
+					remote_path,
+					uploadid,
+					"tmpfile",
+					file=bio,
+					_request_timeout=request_timeout,
+				)
+			return
+		except Exception as e:
+			last_exception = e
+			# 检查是否为 500 错误或超时等网络问题
+			status = getattr(e, "status", None)
+			is_server_error = status is not None and status >= 500
+			is_network_error = is_timeout_error(e) or "connection" in str(e).lower()
+
+			if attempt < max_retries and (is_server_error or is_network_error):
+				# 退避重试
+				wait_time = 2 * attempt
+				print(
+					f"[{filename}] 分片 {idx} 上传失败 (尝试 {attempt}/{max_retries}): {e}。"
+					f"等待 {wait_time}s 后重试...",
+					flush=True,
+				)
+				time.sleep(wait_time)
+				continue
+			
+			# 如果不是可重试错误，或者已达最大重试次数，则抛出
+			if attempt == max_retries:
+				raise
 
 
 async def _upload_parts_async(
@@ -348,9 +375,10 @@ def _upload_to_path(
 
 	if encrypt_filename and password:
 		remote_path = encrypt_path(remote_path, password)
-		if remote_base:
-			# 如果提供了 remote_base，则将其前置且不加密
-			remote_path = f"{remote_base}/{remote_path}"
+
+	if remote_base:
+		# 如果提供了 remote_base，则将其前置且不加密
+		remote_path = f"{remote_base}/{remote_path}"
 
 	remote_path = normalize_remote_path(app_name, remote_path)
 	meta = None

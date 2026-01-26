@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
 from dataclasses import dataclass
 from typing import Optional
 
@@ -224,6 +225,16 @@ def _load_watch_mappings(path: str) -> list[tuple[str, str, tuple[str, ...], boo
 
 def main(argv: Optional[list[str]] = None) -> int:
 	args = build_parser().parse_args(argv)
+
+	# 检查 chunk_size 是否符合百度网盘建议（4MB），给出警告
+	if hasattr(args, "chunk_size") and args.chunk_size and args.chunk_size > 4 * 1024 * 1024:
+		print(
+			f"WARNING: 当前分片大小 ({args.chunk_size} 字节) 大于 4MB。\n"
+			f"百度网盘 API 建议分片大小不超过 4MB，过大分片极易导致 500 Internal Server Error 或 API 报错 (31364/31299)。\n"
+			f"建议设置 CHUNK_SIZE=4194304 或移除自定义配置以使用默认值。",
+			file=sys.stderr
+		)
+
 	cfg = load_config()
 
 	if args.cmd == "login":
