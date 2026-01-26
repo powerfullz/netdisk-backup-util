@@ -278,7 +278,7 @@ async def _upload_parts_async(
 	in_flight: set[asyncio.Task[None]] = set()
 	max_in_flight = max(async_concurrency, 1)
 
-		async def _consume_done(done: set[asyncio.Task[None]]) -> None:
+	async def _consume_done(done: set[asyncio.Task[None]]) -> None:
 		nonlocal uploaded_bytes, completed_chunks, last_print_ts, last_print_percent
 		for task in done:
 			chunk_len = getattr(task, "_chunk_len", 0)
