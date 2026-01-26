@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/crypto/pbkdf2"
 )
@@ -41,6 +42,29 @@ type encryptionMeta struct {
 	Nonce        []byte
 	ChunkSize    uint32
 	OriginalSize uint64
+}
+
+// Decryptor holds configuration and state for the decryption process
+type Decryptor struct {
+	Password    string
+	Recursive   bool
+	DeleteAfter bool
+	FilenameKey []byte
+
+	// Stats
+	SuccessCount int64
+	FailCount    int64
+}
+
+func NewDecryptor(password string, recursive, deleteAfter bool) *Decryptor {
+	// Optimization: Derive filename key once
+	key := deriveAES128Key(password, []byte(filenameSalt))
+	return &Decryptor{
+		Password:    password,
+		Recursive:   recursive,
+		DeleteAfter: deleteAfter,
+		FilenameKey: key,
+	}
 }
 
 func deriveAES128Key(password string, salt []byte) []byte {
@@ -96,7 +120,7 @@ func readEncryptionHeader(r io.Reader) (*encryptionMeta, error) {
 	}, nil
 }
 
-func decryptFile(inputPath string, outputPath string, password string) error {
+func (d *Decryptor) decryptFile(inputPath string, outputPath string) error {
 	in, err := os.Open(inputPath)
 	if err != nil {
 		return fmt.Errorf("打开输入文件失败: %w", err)
@@ -108,7 +132,8 @@ func decryptFile(inputPath string, outputPath string, password string) error {
 		return err
 	}
 
-	key := deriveAES128Key(password, meta.Salt)
+	// For content, we must derive key per file using the unique salt
+	key := deriveAES128Key(d.Password, meta.Salt)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return fmt.Errorf("初始化 AES 失败: %w", err)
@@ -157,24 +182,28 @@ func decryptFile(inputPath string, outputPath string, password string) error {
 	return nil
 }
 
-func decryptName(encryptedName string, password string) string {
+// decryptName uses the pre-calculated FilenameKey
+func (d *Decryptor) decryptName(encryptedName string) string {
+	encryptedName = strings.TrimSuffix(encryptedName, encryptedExt)
 	if !strings.HasPrefix(encryptedName, filenameEncryptPrefix) {
 		return encryptedName
 	}
 	encoded := encryptedName[len(filenameEncryptPrefix):]
-	// Python uses urlsafe_b64encode but rstrip("="). Go's RawURLEncoding handles this.
 	data, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
 		return encryptedName
 	}
 
-	key := deriveAES128Key(password, []byte(filenameSalt))
-	block, err := aes.NewCipher(key)
+	// Use cached key
+	block, err := aes.NewCipher(d.FilenameKey)
 	if err != nil {
 		return encryptedName
 	}
 	// Python: cipher = AES.new(key, AES.MODE_CTR, nonce=b"\x00" * 8)
 	// CTR mode counter is 16 bytes. Nonce (8 bytes) + Initial Counter (8 bytes).
+	// When using NewCTR with 16-byte block size and default IV/nonce usage in the original compatible code:
+	// Go's cipher.NewCTR(block, iv) expects iv to be BlockSize (16 bytes).
+	// The original code used make([]byte, aes.BlockSize) which is all zeros.
 	iv := make([]byte, aes.BlockSize)
 	stream := cipher.NewCTR(block, iv)
 	decrypted := make([]byte, len(data))
@@ -182,29 +211,36 @@ func decryptName(encryptedName string, password string) string {
 	return string(decrypted)
 }
 
-func decryptPath(relPath string, password string) string {
+func (d *Decryptor) decryptPath(relPath string) string {
 	parts := strings.Split(filepath.ToSlash(relPath), "/")
 	for i, part := range parts {
 		if part == "" {
 			continue
 		}
-		parts[i] = decryptName(part, password)
+		parts[i] = d.decryptName(part)
 	}
 	return filepath.FromSlash(strings.Join(parts, "/"))
 }
 
-func outputPathForInput(inputPath string, outputBase string, inputRoot string, password string) (string, error) {
-	rel, err := filepath.Rel(inputRoot, inputPath)
+func (d *Decryptor) outputPathForInput(inputPath string, outputBase string, inputRoot string) (string, error) {
+	relRaw, err := filepath.Rel(inputRoot, inputPath)
 	if err != nil {
 		return "", fmt.Errorf("计算相对路径失败: %w", err)
 	}
 
-	// 先解密路径组件
-	rel = decryptPath(rel, password)
+	// 先尝试解密路径组件（这也会剥离 .encrypted 后缀）
+	rel := d.decryptPath(relRaw)
 
+	if rel != relRaw {
+		// 如果路径发生了变化（解密了文件名或剥离了后缀），则直接使用
+		return filepath.Join(outputBase, rel), nil
+	}
+
+	// 如果没有变化，且以 .encrypted 结尾，则剥离它
 	if strings.HasSuffix(strings.ToLower(rel), encryptedExt) {
 		rel = rel[:len(rel)-len(encryptedExt)]
 	} else {
+		// 既没有解密也没有后缀，追加 .decrypted
 		rel = rel + ".decrypted"
 	}
 	return filepath.Join(outputBase, rel), nil
@@ -218,16 +254,68 @@ func ensureParentDir(path string) error {
 	return os.MkdirAll(dir, 0o755)
 }
 
-func decryptSingle(inputPath string, outputPath string, password string, deleteAfter bool) error {
+func (d *Decryptor) processSingle(inputPath string, outputPath string) error {
 	if err := ensureParentDir(outputPath); err != nil {
 		return fmt.Errorf("创建输出目录失败: %w", err)
 	}
-	if err := decryptFile(inputPath, outputPath, password); err != nil {
+	if err := d.decryptFile(inputPath, outputPath); err != nil {
+		atomic.AddInt64(&d.FailCount, 1)
 		return err
 	}
-	if deleteAfter {
+	if d.DeleteAfter {
 		if err := os.Remove(inputPath); err != nil {
-			return fmt.Errorf("删除源文件失败: %w", err)
+			// 删除失败不算作解密失败，但可以打印警告
+			fmt.Fprintf(os.Stderr, "删除源文件失败 %s: %v\n", inputPath, err)
+		}
+	}
+	atomic.AddInt64(&d.SuccessCount, 1)
+	return nil
+}
+
+func (d *Decryptor) processRecursive(src string, dst string) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+
+	for _, entry := range entries {
+		srcPath := filepath.Join(src, entry.Name())
+		decName := d.decryptName(entry.Name())
+		dstPath := filepath.Join(dst, decName)
+
+		if entry.IsDir() {
+			// 策略：如果开启了 deleteAfter 且在同一驱动器，优先重命名
+			if d.DeleteAfter && srcPath != dstPath {
+				if err := os.Rename(srcPath, dstPath); err == nil {
+					// 重命名成功，在目标位置继续递归解密
+					if err := d.processRecursive(dstPath, dstPath); err != nil {
+						return err
+					}
+					// Remove old dir if empty (Rename moved it, so srcPath should be gone or user handles it? Rename moves it. So no need to remove.)
+					continue
+				}
+			}
+
+			// 否则常规递归
+			if err := d.processRecursive(srcPath, dstPath); err != nil {
+				return err
+			}
+			if d.DeleteAfter && srcPath != dstPath {
+				// 清理空目录
+				os.Remove(srcPath)
+			}
+		} else {
+			isEnc := strings.HasSuffix(strings.ToLower(entry.Name()), encryptedExt) || strings.HasPrefix(entry.Name(), filenameEncryptPrefix)
+			if !isEnc {
+				continue
+			}
+			if err := d.processSingle(srcPath, dstPath); err != nil {
+				fmt.Fprintf(os.Stderr, "解密失败 %s: %v\n", srcPath, err)
+			}
 		}
 	}
 	return nil
@@ -252,6 +340,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	decryptor := NewDecryptor(*password, *recursive, *deleteAfter)
+
 	if info.IsDir() {
 		if *outputPath == "" {
 			*outputPath = *inputPath
@@ -260,81 +350,54 @@ func main() {
 			fmt.Fprintln(os.Stderr, "输入为目录时需要指定 -r")
 			os.Exit(2)
 		}
-		outInfo, err := os.Stat(*outputPath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				if err := os.MkdirAll(*outputPath, 0o755); err != nil {
-					fmt.Fprintln(os.Stderr, "创建输出目录失败:", err)
-					os.Exit(1)
-				}
-			} else {
-				fmt.Fprintln(os.Stderr, "读取输出路径失败:", err)
+
+		// 计算目标根目录
+		parent := filepath.Dir(*inputPath)
+		oldName := filepath.Base(*inputPath)
+		decName := decryptor.decryptName(oldName)
+		targetRoot := *outputPath
+		if targetRoot == *inputPath {
+			targetRoot = filepath.Join(parent, decName)
+		}
+
+		if *deleteAfter && *inputPath != targetRoot {
+			// 尝试重命名根目录
+			if err := os.Rename(*inputPath, targetRoot); err == nil {
+				*inputPath = targetRoot
+			}
+		}
+
+		if err := decryptor.processRecursive(*inputPath, targetRoot); err != nil {
+			fmt.Fprintln(os.Stderr, "解密失败:", err)
+			os.Exit(1)
+		}
+
+	} else {
+		outputBase := *outputPath
+		if outputBase == "" {
+			outputBase = filepath.Dir(*inputPath)
+		}
+		fileOut := outputBase
+		// Check if outputBase is a directory
+		if outInfo, err := os.Stat(outputBase); err == nil && outInfo.IsDir() {
+			outPath, err := decryptor.outputPathForInput(*inputPath, outputBase, filepath.Dir(*inputPath))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "计算输出路径失败:", err)
 				os.Exit(1)
 			}
-		} else if !outInfo.IsDir() {
-			fmt.Fprintln(os.Stderr, "输入为目录时输出路径必须为目录")
-			os.Exit(2)
+			fileOut = outPath
 		}
 
-		total := 0
-		failed := 0
-		walkErr := filepath.WalkDir(*inputPath, func(path string, d os.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				return nil
-			}
-			if !strings.HasSuffix(strings.ToLower(d.Name()), encryptedExt) {
-				return nil
-			}
-			outPath, err := outputPathForInput(path, *outputPath, *inputPath, *password)
-			if err != nil {
-				failed++
-				fmt.Fprintln(os.Stderr, "跳过文件:", err)
-				return nil
-			}
-			total++
-			if err := decryptSingle(path, outPath, *password, *deleteAfter); err != nil {
-				failed++
-				fmt.Fprintln(os.Stderr, "解密失败:", path, err)
-			}
-			return nil
-		})
-		if walkErr != nil {
-			fmt.Fprintln(os.Stderr, "遍历目录失败:", walkErr)
+		if err := decryptor.processSingle(*inputPath, fileOut); err != nil {
+			fmt.Fprintln(os.Stderr, "解密失败:", err)
 			os.Exit(1)
 		}
-		if total == 0 {
-			fmt.Println("未找到可解密文件")
-			return
-		}
-		if failed > 0 {
-			fmt.Printf("解密完成：成功 %d，失败 %d\n", total-failed, failed)
-			os.Exit(1)
-		}
-		fmt.Printf("解密完成：成功 %d\n", total)
-		return
 	}
 
-	outputBase := *outputPath
-	if outputBase == "" {
-		outputBase = filepath.Dir(*inputPath)
+	// Output stats
+	fmt.Printf("解密完成：成功 %d", decryptor.SuccessCount)
+	if decryptor.FailCount > 0 {
+		fmt.Printf("，失败 %d", decryptor.FailCount)
 	}
-	fileOut := outputBase
-	if outInfo, err := os.Stat(outputBase); err == nil && outInfo.IsDir() {
-		outPath, err := outputPathForInput(*inputPath, outputBase, filepath.Dir(*inputPath), *password)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "计算输出路径失败:", err)
-			os.Exit(1)
-		}
-		fileOut = outPath
-	}
-
-	if err := decryptSingle(*inputPath, fileOut, *password, *deleteAfter); err != nil {
-		fmt.Fprintln(os.Stderr, "解密失败:", err)
-		os.Exit(1)
-	}
-
-	fmt.Println("解密完成")
+	fmt.Println()
 }
