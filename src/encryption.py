@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import struct
 from dataclasses import dataclass
-from typing import BinaryIO, Iterable
+from typing import BinaryIO, Iterable, Optional
 from Crypto.Cipher import AES
 
 
@@ -17,6 +18,10 @@ SALT_LEN = 16  # PBKDF2 盐长度（字节）
 NONCE_LEN = 8  # AES-CTR nonce 长度（字节），与 pycryptodome 的 CTR 计数器拼接
 PBKDF2_ITERATIONS = 200_000  # PBKDF2 迭代次数
 AES128_KEY_LEN = 16  # AES-128 密钥长度（字节）
+
+# 文件名加密常量
+FILENAME_ENCRYPT_PREFIX = "NDB64_"
+FILENAME_SALT = b"ND_FILENAME_SALT"  # 固定盐实现确定性加密
 
 
 @dataclass(frozen=True)
@@ -159,3 +164,65 @@ def decrypt_file(input_path: str, output_path: str, password: str) -> None:
 		if actual_size != meta.original_size:
 			with open(output_path, "rb+") as out:
 				out.truncate(meta.original_size)
+
+
+def encrypt_name(name: str, password: str) -> str:
+	"""对文件名或目录名进行确定性加密。"""
+	if not name:
+		return name
+	key = _derive_aes128_key(password, FILENAME_SALT)
+	# 使用固定 nonce 以实现确定性加密（同一原始文件名对应同一加密后文件名）
+	cipher = AES.new(key, AES.MODE_CTR, nonce=b"\x00" * NONCE_LEN)
+	encrypted = cipher.encrypt(name.encode("utf-8"))
+	# 使用 urlsafe base64 以确保网盘路径兼容性，去掉末尾的 '='
+	return FILENAME_ENCRYPT_PREFIX + base64.urlsafe_b64encode(encrypted).decode("utf-8").rstrip("=")
+
+
+def decrypt_name(encrypted_name: str, password: str) -> str:
+	"""对加密的文件名或目录名进行解密。"""
+	if not encrypted_name.startswith(FILENAME_ENCRYPT_PREFIX):
+		return encrypted_name
+	key = _derive_aes128_key(password, FILENAME_SALT)
+	encoded = encrypted_name[len(FILENAME_ENCRYPT_PREFIX) :]
+	# 补齐 base64 padding
+	padding = "=" * (4 - len(encoded) % 4)
+	try:
+		encrypted = base64.urlsafe_b64decode(encoded + padding)
+		cipher = AES.new(key, AES.MODE_CTR, nonce=b"\x00" * NONCE_LEN)
+		decrypted = cipher.decrypt(encrypted)
+		return decrypted.decode("utf-8")
+	except Exception:
+		# 解密失败则返回原始串
+		return encrypted_name
+
+
+def encrypt_path(path: str, password: str) -> str:
+	"""对路径进行分段加密。
+	
+	例如 "a/b/c.txt" -> "NDB64_xxx/NDB64_yyy/NDB64_zzz"
+	"""
+	if not path:
+		return path
+	# 统一使用正斜杠并分割
+	parts = path.replace("\\", "/").split("/")
+	encrypted_parts = []
+	for p in parts:
+		if not p:
+			encrypted_parts.append("")
+			continue
+		encrypted_parts.append(encrypt_name(p, password))
+	return "/".join(encrypted_parts)
+
+
+def decrypt_path(path: str, password: str) -> str:
+	"""对路径进行分段解密。"""
+	if not path:
+		return path
+	parts = path.replace("\\", "/").split("/")
+	decrypted_parts = []
+	for p in parts:
+		if not p:
+			decrypted_parts.append("")
+			continue
+		decrypted_parts.append(decrypt_name(p, password))
+	return "/".join(decrypted_parts)

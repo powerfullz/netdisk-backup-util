@@ -9,7 +9,12 @@ import openapi_client
 from openapi_client.api import fileinfo_api
 
 from auth_flow import refresh_access_token_if_needed
-from encryption import iter_encrypted_chunks, prepare_encryption_meta
+from encryption import (
+	iter_encrypted_chunks,
+	prepare_encryption_meta,
+	decrypt_path,
+	encrypt_path,
+)
 from utils import (
 	compute_file_md5,
 	iter_files_fast,
@@ -26,6 +31,7 @@ class CheckConfig:
 	token_cache: str
 	chunk_size: int = 4 * 1024 * 1024
 	encrypt: bool = False
+	encrypt_filename: bool = False
 	password: Optional[str] = None
 	checksum: bool = False
 	mtime_window_sec: int = 2
@@ -44,6 +50,8 @@ def _collect_remote_listing(
 	access_token: str,
 	base_remote: str,
 	*,
+	password: str | None = None,
+	encrypt_filename: bool = False,
 	request_timeout: float | tuple[float, float] | None,
 ) -> Dict[str, dict]:
 	remote_index: Dict[str, dict] = {}
@@ -85,6 +93,11 @@ def _collect_remote_listing(
 					rel = _remote_rel(base_remote, path)
 					if not rel:
 						continue
+
+					# 如果启用了文件名加密，则解密相对路径以匹配本地文件
+					if encrypt_filename and password:
+						rel = decrypt_path(rel, password)
+
 					remote_index[rel] = item
 				if len(items) < limit:
 					break
@@ -102,7 +115,7 @@ def _compute_encrypted_md5_and_size(path: str, password: str, chunk_size: int) -
 	return hash_md5.hexdigest(), total
 
 
-def check_directories(cfg: CheckConfig, mappings: list[tuple[str, str, Tuple[str, ...]]]) -> int:
+def check_directories(cfg: CheckConfig, mappings: list[tuple[str, str, Tuple[str, ...], bool, bool]]) -> int:
 	if not mappings:
 		raise SystemExit("未提供任何需要校验的目录")
 
@@ -117,11 +130,19 @@ def check_directories(cfg: CheckConfig, mappings: list[tuple[str, str, Tuple[str
 	total_checked = 0
 	total_extra = 0
 
-	for watch_dir, base_remote, excludes in mappings:
+	for watch_dir, base_remote, excludes, m_encrypt, m_encrypt_fn in mappings:
 		abs_dir = os.path.abspath(watch_dir)
 		if not os.path.isdir(abs_dir):
 			raise SystemExit(f"本地目录不存在或不是目录：{abs_dir}")
+
+		# 映射级别的加密设置 override
+		do_encrypt = m_encrypt or cfg.encrypt
+		do_encrypt_fn = m_encrypt_fn or cfg.encrypt_filename
+
 		remote_base = base_remote or os.path.basename(os.path.normpath(abs_dir))
+		if do_encrypt_fn and cfg.password:
+			remote_base = encrypt_path(remote_base, cfg.password)
+
 		remote_root = normalize_remote_path(cfg.app_name, remote_base)
 		normalized_excludes = normalize_excludes(abs_dir, list(excludes))
 
@@ -129,12 +150,14 @@ def check_directories(cfg: CheckConfig, mappings: list[tuple[str, str, Tuple[str
 		remote_index = _collect_remote_listing(
 			access_token,
 			remote_root,
+			password=cfg.password,
+			encrypt_filename=do_encrypt_fn,
 			request_timeout=cfg.request_timeout,
 		)
 		matched_remote_keys: set[str] = set()
 
 		for local_path, rel_path in iter_files_fast(abs_dir, normalized_excludes):
-			local_key = f"{rel_path}.encrypted" if cfg.encrypt else rel_path
+			local_key = f"{rel_path}.encrypted" if do_encrypt else rel_path
 			remote_info = remote_index.get(local_key)
 			if not remote_info:
 				print(f"缺少远端文件: {rel_path}")
@@ -150,11 +173,11 @@ def check_directories(cfg: CheckConfig, mappings: list[tuple[str, str, Tuple[str
 			remote_mtime = int(remote_info.get("server_mtime") or 0)
 			remote_md5 = str(remote_info.get("md5") or "").lower()
 
-			if cfg.encrypt and not cfg.checksum:
+			if do_encrypt and not cfg.checksum:
 				continue
 
 			if cfg.checksum and remote_md5:
-				if cfg.encrypt:
+				if do_encrypt:
 					if not cfg.password:
 						raise SystemExit("启用加密校验需要提供密码")
 					local_md5, enc_size = _compute_encrypted_md5_and_size(

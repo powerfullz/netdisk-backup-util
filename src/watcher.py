@@ -93,6 +93,7 @@ class WatchConfig:
 	exclude: Tuple[str, ...] = ()
 	chunk_size: int = 4 * 1024 * 1024
 	encrypt: bool = False
+	encrypt_filename: bool = False
 	password: Optional[str] = None
 	async_concurrency: int = 3
 	state_path: str = DEFAULT_STATE_PATH
@@ -111,7 +112,13 @@ _last_event_time: Dict[str, float] = {}
 _failed_log_lock = threading.Lock()
 
 
-def _build_watch_cfg(cfg: WatchConfig, watch_dir: str, excludes: Tuple[str, ...] = ()) -> WatchConfig:
+def _build_watch_cfg(
+	cfg: WatchConfig,
+	watch_dir: str,
+	excludes: Tuple[str, ...] = (),
+	encrypt: bool | None = None,
+	encrypt_filename: bool | None = None,
+) -> WatchConfig:
 	return WatchConfig(
 		app_name=cfg.app_name,
 		client_id=cfg.client_id,
@@ -120,7 +127,8 @@ def _build_watch_cfg(cfg: WatchConfig, watch_dir: str, excludes: Tuple[str, ...]
 		watch_dir=watch_dir,
 		exclude=excludes,
 		chunk_size=cfg.chunk_size,
-		encrypt=cfg.encrypt,
+		encrypt=encrypt if encrypt is not None else cfg.encrypt,
+		encrypt_filename=encrypt_filename if encrypt_filename is not None else cfg.encrypt_filename,
 		password=cfg.password,
 		async_concurrency=cfg.async_concurrency,
 		state_path=cfg.state_path,
@@ -141,6 +149,7 @@ def _record_failed_upload(cfg: WatchConfig, task: UploadTask, exc: Exception) ->
 			remote_path=task.remote_path,
 			rel_path=task.rel_path,
 			encrypt=task.encrypt,
+			encrypt_filename=task.encrypt_filename,
 			mtime_ns=task.stable_info[0],
 			size=task.stable_info[1],
 			error=str(exc),
@@ -183,7 +192,14 @@ def _handle_event(ctx: HandlerContext, event: FileSystemEvent) -> None:
 			return
 		ctx.last_seen[path] = stable
 	with ctx.state_lock:
-		if _should_skip_upload(ctx.state, ctx.root_key, rel_path, stable, ctx.cfg.encrypt):
+		if _should_skip_upload(
+			ctx.state,
+			ctx.root_key,
+			rel_path,
+			stable,
+			ctx.cfg.encrypt,
+			ctx.cfg.encrypt_filename,
+		):
 			return
 
 	# 添加到批量上传队列，而不是立即上传
@@ -268,15 +284,19 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 		# 某些平台/线程环境下不允许设置信号处理器
 		pass
 	try:
-		for watch_dir, base_remote, excludes in mappings:
+		for watch_dir, base_remote, excludes, m_encrypt, m_encrypt_fn in mappings:
 			abs_dir = os.path.abspath(watch_dir)
 			if not os.path.isdir(abs_dir):
 				raise SystemExit(f"监听目录不存在或不是目录：{abs_dir}")
 			remote_base = base_remote or os.path.basename(os.path.normpath(abs_dir))
 			root_key = abs_dir
-			root_state = _ensure_root_state(state, root_key, remote_base, cfg.encrypt)
+			
+			do_encrypt = m_encrypt or cfg.encrypt
+			do_encrypt_fn = m_encrypt_fn or cfg.encrypt_filename
+			
+			root_state = _ensure_root_state(state, root_key, remote_base, do_encrypt)
 			normalized_excludes = normalize_excludes(abs_dir, list(excludes))
-			mapping_cfg = _build_watch_cfg(cfg, abs_dir, normalized_excludes)
+			mapping_cfg = _build_watch_cfg(cfg, abs_dir, normalized_excludes, do_encrypt, do_encrypt_fn)
 
 			_initial_full_sync(mapping_cfg, abs_dir, remote_base, state, root_key, root_state, state_path, state_queue, state_lock)
 
@@ -353,6 +373,7 @@ def _should_skip_upload(
 	rel_path: str,
 	stable: Tuple[int, int],
 	encrypt: bool,
+	encrypt_filename: bool,
 ) -> bool:
 	root_state = state.get("roots", {}).get(root_key)
 	if not isinstance(root_state, dict):
@@ -367,6 +388,7 @@ def _should_skip_upload(
 		int(info.get("mtime_ns") or 0) == stable[0]
 		and int(info.get("size") or -1) == stable[1]
 		and bool(info.get("encrypted")) == bool(encrypt)
+		and bool(info.get("encrypt_filename")) == bool(encrypt_filename)
 	)
 
 
@@ -376,6 +398,7 @@ def _update_state(
 	rel_path: str,
 	stable: Tuple[int, int],
 	encrypt: bool,
+	encrypt_filename: bool,
 ) -> None:
 	base_remote = state.get("roots", {}).get(root_key, {}).get("remote_base", "")
 	root_state = _ensure_root_state(state, root_key, base_remote, encrypt)
@@ -384,6 +407,7 @@ def _update_state(
 		"mtime_ns": stable[0],
 		"size": stable[1],
 		"encrypted": bool(encrypt),
+		"encrypt_filename": bool(encrypt_filename),
 		"updated_at": now_ts(),
 	}
 	root_state["updated_at"] = now_ts()
@@ -428,7 +452,14 @@ def _initial_full_sync(
 			try:
 				res = fut.result()
 				with state_lock:
-					_update_state(state, root_key, task.rel_path, task.stable_info, task.encrypt)
+					_update_state(
+						state,
+						root_key,
+						task.rel_path,
+						task.stable_info,
+						task.encrypt,
+						task.encrypt_filename,
+					)
 					snapshot = snapshot_state(state)
 					state_queue.put(('UPDATE_STATE', snapshot))
 				_clear_failed_upload(cfg, task)
@@ -445,7 +476,7 @@ def _initial_full_sync(
 				stable = wait_for_stable_stat(local_path)
 				if not stable:
 					continue
-				if _should_skip_upload(state, root_key, rel_path, stable, cfg.encrypt):
+				if _should_skip_upload(state, root_key, rel_path, stable, cfg.encrypt, cfg.encrypt_filename):
 					continue
 				remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
 				task = UploadTask(
@@ -454,6 +485,7 @@ def _initial_full_sync(
 					rel_path=rel_path,
 					stable_info=stable,
 					encrypt=cfg.encrypt,
+					encrypt_filename=cfg.encrypt_filename,
 					timestamp=time.time(),
 					event_type='created'
 				)
@@ -505,6 +537,7 @@ def _add_to_batch_upload(ctx: HandlerContext, path: str, rel_path: str, stable: 
 		rel_path=rel_path,
 		stable_info=stable,
 		encrypt=ctx.cfg.encrypt,
+		encrypt_filename=ctx.cfg.encrypt_filename,
 		timestamp=time.time(),
 		event_type=event_type
 	)
@@ -561,7 +594,14 @@ def process_current_batch(ctx: HandlerContext) -> None:
 	
 	def _on_success(task: UploadTask, res: dict) -> None:
 		with ctx.state_lock:
-			_update_state(ctx.state, ctx.root_key, task.rel_path, task.stable_info, task.encrypt)
+			_update_state(
+				ctx.state,
+				ctx.root_key,
+				task.rel_path,
+				task.stable_info,
+				task.encrypt,
+				task.encrypt_filename,
+			)
 			snapshot = snapshot_state(ctx.state)
 			ctx.state_queue.put(('UPDATE_STATE', snapshot))
 		_clear_failed_upload(ctx.cfg, task)

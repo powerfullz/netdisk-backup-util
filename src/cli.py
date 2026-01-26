@@ -100,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
 	p_up.add_argument("--remote", required=True, help="网盘路径：绝对路径或相对 app 根路径")
 	p_up.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
 	p_up.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
+	p_up.add_argument("--encrypt-filename", action="store_true", help="启用文件名及路径加密")
 	p_up.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
 
 	p_dec = sub.add_parser("decrypt", help="解密 .encrypted 文件或目录（支持递归与多输入）")
@@ -112,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
 	p_watch.add_argument("--config", help="监听配置文件（JSON），包含本地目录与远端相对路径映射（默认 ./backup_plan.json）")
 	p_watch.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
 	p_watch.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
+	p_watch.add_argument("--encrypt-filename", action="store_true", help="启用文件名及路径加密")
 	p_watch.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
 
 	p_retry = sub.add_parser("retry-failed", help="重新上传失败的项目（从 JSON 记录中读取）")
@@ -126,16 +128,32 @@ def build_parser() -> argparse.ArgumentParser:
 	p_check.add_argument("--config", help="监听配置文件（JSON），默认 ./backup_plan.json")
 	p_check.add_argument("--checksum", action="store_true", help="启用 checksum 对账（优先使用远端 md5）")
 	p_check.add_argument("--encrypt", action="store_true", help="按加密上传的文件名规则校验（会匹配 .encrypted）")
+	p_check.add_argument("--encrypt-filename", action="store_true", help="按文件名加密规则校验")
 	p_check.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
 
 	return p
 
 
-def _default_decrypt_output(input_path: str) -> str:
-	# 默认解密输出规则：去掉 .encrypted，否则追加 .decrypted
-	if input_path.endswith(".encrypted"):
-		return input_path[: -len(".encrypted")]
-	return input_path + ".decrypted"
+def _default_decrypt_output(input_path: str, password: str | None = None) -> str:
+	"""默认解密输出规则：处理后缀并尝试解密文件名。"""
+	dirname = os.path.dirname(input_path)
+	basename = os.path.basename(input_path)
+
+	# 1. 移除 .encrypted 后缀
+	has_ext = basename.endswith(".encrypted")
+	if has_ext:
+		basename = basename[: -len(".encrypted")]
+
+	# 2. 如果是加密的文件名，尝试解密
+	from encryption import FILENAME_ENCRYPT_PREFIX, decrypt_name
+
+	if password and basename.startswith(FILENAME_ENCRYPT_PREFIX):
+		basename = decrypt_name(basename, password)
+	elif not has_ext:
+		# 既没有后缀也不是加密文件名，追加 .decrypted
+		basename += ".decrypted"
+
+	return os.path.join(dirname, basename)
 
 
 def _iter_decrypt_files(inputs: list[str]) -> list[str]:
@@ -163,7 +181,7 @@ def _iter_decrypt_files(inputs: list[str]) -> list[str]:
 	return files
 
 
-def _load_watch_mappings(path: str) -> list[tuple[str, str, tuple[str, ...]]]:
+def _load_watch_mappings(path: str) -> list[tuple[str, str, tuple[str, ...], bool, bool]]:
 	data = load_json_config(path)
 	if not data:
 		raise SystemExit(f"配置文件为空或不存在：{path}")
@@ -174,13 +192,15 @@ def _load_watch_mappings(path: str) -> list[tuple[str, str, tuple[str, ...]]]:
 	if not isinstance(raw, list):
 		raise SystemExit("配置格式错误：watch 必须是列表")
 
-	mappings: list[tuple[str, str, tuple[str, ...]]] = []
+	mappings: list[tuple[str, str, tuple[str, ...], bool, bool]] = []
 	for idx, item in enumerate(raw, start=1):
 		if not isinstance(item, dict):
 			raise SystemExit(f"配置项格式错误：第 {idx} 项不是对象")
 		local = (item.get("local") or item.get("dir") or "").strip()
 		remote = (item.get("remote") or item.get("remote_base") or "").strip()
 		excludes = item.get("exclude") or item.get("excludes") or []
+		encrypt = bool(item.get("encrypt", False))
+		encrypt_filename = bool(item.get("encrypt_filename", False))
 		if isinstance(excludes, str):
 			excludes = [excludes]
 		if not isinstance(excludes, list):
@@ -188,7 +208,7 @@ def _load_watch_mappings(path: str) -> list[tuple[str, str, tuple[str, ...]]]:
 		exclude_list = tuple(str(x).strip() for x in excludes if str(x).strip())
 		if not local:
 			raise SystemExit(f"配置项缺少 local/dir：第 {idx} 项")
-		mappings.append((local, remote, exclude_list))
+		mappings.append((local, remote, exclude_list, encrypt, encrypt_filename))
 
 	return mappings
 
@@ -214,6 +234,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 				args.remote,
 				chunk_size=args.chunk_size,
 				encrypt=args.encrypt,
+				encrypt_filename=args.encrypt_filename,
 				password=password,
 				async_concurrency=args.concurrency,
 			)
@@ -232,6 +253,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 				remote_path=args.remote,
 				rel_path=os.path.basename(args.local),
 				encrypt=bool(args.encrypt),
+				encrypt_filename=bool(args.encrypt_filename),
 				mtime_ns=mtime_ns,
 				size=size,
 				error=str(exc),
@@ -247,7 +269,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 		if args.output and len(input_files) != 1:
 			raise SystemExit("--output 仅在单文件输入时生效")
 		for input_path in input_files:
-			output_path = args.output or _default_decrypt_output(input_path)
+			output_path = args.output or _default_decrypt_output(input_path, password)
 			decrypt_file(input_path, output_path, password)
 			if args.delete_source:
 				os.remove(input_path)
@@ -264,6 +286,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 			if not mappings:
 				raise SystemExit("配置文件中未找到可监听的目录映射")
 			primary_watch_dir = mappings[0][0]
+			watch_mappings = [(local, remote, excludes) for local, remote, excludes, _, _ in mappings]
 			watch_directories(
 				WatchConfig(
 					app_name=cfg.app_name,
@@ -273,11 +296,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 					watch_dir=primary_watch_dir,
 					chunk_size=args.chunk_size,
 					encrypt=args.encrypt,
+					encrypt_filename=args.encrypt_filename,
 					password=password,
 					async_concurrency=args.concurrency,
 				)
 				,
-				mappings,
+				watch_mappings,
 			)
 		else:
 			watch_dir = args.dir or ""
@@ -292,6 +316,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 					watch_dir=watch_dir,
 					chunk_size=args.chunk_size,
 					encrypt=args.encrypt,
+					encrypt_filename=args.encrypt_filename,
 					password=password,
 					async_concurrency=args.concurrency,
 				)
@@ -322,6 +347,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 					remote_path=remote_path,
 					rel_path=str(item.get("rel_path") or os.path.basename(local_path)),
 					encrypt=bool(item.get("encrypt")),
+					encrypt_filename=bool(item.get("encrypt_filename")),
 					mtime_ns=int(item.get("mtime_ns") or 0),
 					size=int(item.get("size") or 0),
 					error="本地文件不存在，跳过重试",
@@ -329,6 +355,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 				print(f"跳过（本地文件不存在）：{local_path}")
 				continue
 			need_encrypt = bool(item.get("encrypt"))
+			need_encrypt_filename = bool(item.get("encrypt_filename"))
 			if need_encrypt and not password.strip():
 				record_failed_upload(
 					failed_path,
@@ -336,6 +363,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 					remote_path=remote_path,
 					rel_path=str(item.get("rel_path") or os.path.basename(local_path)),
 					encrypt=True,
+					encrypt_filename=need_encrypt_filename,
 					mtime_ns=int(item.get("mtime_ns") or 0),
 					size=int(item.get("size") or 0),
 					error="缺少加密密码，无法重试",
@@ -350,6 +378,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 					remote_path,
 					chunk_size=args.chunk_size,
 					encrypt=need_encrypt,
+					encrypt_filename=need_encrypt_filename,
 					password=password if need_encrypt else None,
 					async_concurrency=args.concurrency,
 				)
@@ -370,6 +399,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 					remote_path=remote_path,
 					rel_path=str(item.get("rel_path") or os.path.basename(local_path)),
 					encrypt=need_encrypt,
+					encrypt_filename=need_encrypt_filename,
 					mtime_ns=mtime_ns,
 					size=size,
 					error=str(exc),
@@ -391,7 +421,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 			if not watch_dir:
 				raise SystemExit("未设置校验目录：请通过 --dir 指定，或在 ./backup_plan.json 中配置并使用默认读取")
 			remote = (args.remote or "").strip()
-			mappings = [(watch_dir, remote, tuple())]
+			mappings = [(watch_dir, remote, tuple(), args.encrypt, args.encrypt_filename)]
 
 		return check_directories(
 			CheckConfig(
@@ -401,6 +431,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 				token_cache=cfg.token_cache,
 				chunk_size=args.chunk_size,
 				encrypt=args.encrypt,
+				encrypt_filename=args.encrypt_filename,
 				password=password,
 				checksum=args.checksum,
 			),

@@ -17,6 +17,7 @@ from encryption import (
 	compute_encrypted_block_md5_list,
 	iter_encrypted_chunks,
 	prepare_encryption_meta,
+	encrypt_path,
 )
 from utils import compute_block_md5_list, iter_file_chunks, normalize_remote_path, summarize_api_result, is_timeout_error
 
@@ -44,6 +45,8 @@ class UploadConfig(Protocol):
 	@property
 	def encrypt(self) -> bool: ...
 	@property
+	def encrypt_filename(self) -> bool: ...
+	@property
 	def password(self) -> Optional[str]: ...
 	@property
 	def request_timeout(self) -> float | tuple[float, float] | None: ...
@@ -64,8 +67,9 @@ class UploadTask:
 	rel_path: str
 	stable_info: Tuple[int, int]
 	encrypt: bool
-	timestamp: float
-	event_type: str
+	encrypt_filename: bool = False
+	timestamp: float = 0.0
+	event_type: str = "created"
 
 
 def upload_file(
@@ -76,6 +80,7 @@ def upload_file(
 	*,
 	chunk_size: int = 4 * 1024 * 1024,
 	encrypt: bool = False,
+	encrypt_filename: bool = False,
 	password: str | None = None,
 	request_timeout: float | tuple[float, float] | None = None,
 	async_concurrency: int = 3,
@@ -87,6 +92,7 @@ def upload_file(
 		remote_path,
 		chunk_size=chunk_size,
 		encrypt=encrypt,
+		encrypt_filename=encrypt_filename,
 		password=password,
 		request_timeout=request_timeout,
 		replace_on_conflict=True,
@@ -99,8 +105,15 @@ def upload_with_retry(
 	access_token: str,
 	local_path: str,
 	remote_path: str,
+	*,
+	encrypt: bool | None = None,
+	encrypt_filename: bool | None = None,
 ) -> dict:
 	last_exc: Exception | None = None
+	# 优先使用显式指定的加密选项，否则回退到全局配置
+	do_encrypt = encrypt if encrypt is not None else cfg.encrypt
+	do_encrypt_filename = encrypt_filename if encrypt_filename is not None else cfg.encrypt_filename
+
 	for attempt in range(1, max(cfg.retry_times, 1) + 1):
 		try:
 			return upload_file(
@@ -109,7 +122,8 @@ def upload_with_retry(
 				local_path,
 				remote_path,
 				chunk_size=cfg.chunk_size,
-				encrypt=cfg.encrypt,
+				encrypt=do_encrypt,
+				encrypt_filename=do_encrypt_filename,
 				password=cfg.password,
 				request_timeout=cfg.request_timeout,
 				async_concurrency=cfg.async_concurrency,
@@ -131,7 +145,14 @@ def upload_with_retry(
 
 def upload_task_with_retry(cfg: UploadConfig, access_token: str, task: UploadTask) -> dict:
 	"""带重试机制的单文件上传"""
-	return upload_with_retry(cfg, access_token, task.local_path, task.remote_path)
+	return upload_with_retry(
+		cfg,
+		access_token,
+		task.local_path,
+		task.remote_path,
+		encrypt=task.encrypt,
+		encrypt_filename=task.encrypt_filename,
+	)
 
 
 def run_upload_tasks(
@@ -185,6 +206,7 @@ def batch_upload_files(
 			rel_path=rel_path,
 			stable_info=stable,
 			encrypt=cfg.encrypt,
+			encrypt_filename=cfg.encrypt_filename,
 			timestamp=time.time(),
 			event_type="created",
 		)
@@ -300,6 +322,7 @@ def _upload_to_path(
 	*,
 	chunk_size: int,
 	encrypt: bool,
+	encrypt_filename: bool,
 	password: str | None,
 	request_timeout: float | tuple[float, float] | None,
 	replace_on_conflict: bool,
@@ -307,6 +330,9 @@ def _upload_to_path(
 ) -> dict:
 	if not os.path.isfile(local_path):
 		raise SystemExit(f"本地文件不存在：{local_path}")
+
+	if encrypt_filename and password:
+		remote_path = encrypt_path(remote_path, password)
 
 	remote_path = normalize_remote_path(app_name, remote_path)
 	meta = None

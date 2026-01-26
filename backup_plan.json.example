@@ -5,7 +5,9 @@
       "remote": "relative/remote/directory",
       "exclude": [
         "./path/to/exclude/"
-      ]
+      ],
+      "encrypt": true,
+      "encrypt_filename": true
     }
   ]
 }
