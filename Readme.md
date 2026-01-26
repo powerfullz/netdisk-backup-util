@@ -82,33 +82,30 @@ Working In Progress....
 
 ## 4.1) 加密上传与解密
 
-本工具支持 **AES-128 分片加密上传**，会在网盘文件名后自动追加 `.encrypted`。
+本工具支持 **AES-128 分片加密上传**，以及 **文件名/路径加密（混淆）**。
 
 准备：在 `.env` 设置加密密码：
 
 - `FILE_ENCRYPTION_PASSWORD`
 
-加密上传：
+加密上传（仅内容加密）：
 
 - `python main.py upload --local demo/uploadtestdata/a.txt --remote a.txt --encrypt`
 
-解密文件：
+加密上传（内容与文件名同时加密）：
+
+- `python main.py upload --local demo/uploadtestdata/a.txt --remote a.txt --encrypt --encrypt-filename`
+
+解密文件/目录：
 
 - `python main.py decrypt --input a.txt.encrypted`
-
-解密多个文件或目录（递归查找 `.encrypted`）：
-
-- `python main.py decrypt --input a.txt.encrypted b.txt.encrypted /path/to/dir`
-
-解密完成后删除原加密文件：
-
-- `python main.py decrypt --input /path/to/dir --delete-source`
+- `python main.py decrypt --input /path/to/encrypted_dir --delete-source`
 
 说明：
 
-- 解密默认输出为去掉 `.encrypted` 的同名文件（若不是该后缀则追加 `.decrypted`）
-- `--output` 仅在单文件输入时生效
-- 加密过程与上传分片对齐，避免大文件占用过多内存
+- 启用了文件名加密的文件在网盘中会以 `NDB64_` 开头命名。
+- 解密时若提供密码，程序会自动尝试还原混淆后的原始文件名。
+- 加密过程采用确定性算法，同一密码下同一原始文件名始终映射到相同的加密名，确保增量备份正常运行。
 
 ### Go 解密器（高性能）
 
@@ -132,9 +129,10 @@ Working In Progress....
 
 说明：
 
-- `-o` 可选，省略时默认输出到源目录
-- 目录模式仅处理 `.encrypted` 文件，并保持相对路径结构
-- `-d` 会在解密成功后删除源文件
+- `-o` 可选，省略时默认输出到源目录。
+- 目录模式仅处理 `.encrypted` 文件，并保持相对路径结构。
+- 若提供了正确的密码，Go 解密器同样支持还原被混淆（加密）的文件名。
+- `-d` 会在解密成功后删除源文件。
 
 ## 4.2) 目录监控自动上传（inotify）
 
@@ -154,12 +152,9 @@ JSON 配置示例：
 		{
 			"local": "D:/Backup/Photos",
 			"remote": "photos",
-			"exclude": ["./photos/thumbnails", "./photos/archive.zip"]
-		},
-		{
-			"local": "D:/Backup/Documents",
-			"remote": "docs",
-			"exclude": ["./docs/tmp", "./docs/archive.zip"]
+			"exclude": ["./photos/thumbnails"],
+			"encrypt": true,
+			"encrypt_filename": true
 		}
 	]
 }
@@ -170,6 +165,8 @@ JSON 配置示例：
 - `local`：本地目录（必填）
 - `remote`：远端相对路径（可选）。为空时默认使用目录名作为远端根
 - `exclude`：排除路径（可选，支持文件或目录；相对 `local` 的路径）
+- `encrypt`：是否加密文件内容（针对该目录）
+- `encrypt_filename`：是否加密文件名（针对该目录）
 - 远端路径会保持本地相对路径结构，根目录对应 `/apps/<BAIDU_APP_NAME>/...`
 - 新建文件：自动上传
 - 修改文件：自动覆盖（同路径）
@@ -196,7 +193,9 @@ JSON 配置示例：
 
 - 校验使用百度网盘 `fileinfo` 接口的返回字段（如 `size/server_mtime/md5`）。
 - 若远端未返回 `md5` 字段，会回退为 `size + server_mtime` 的一致性判断。
-- 启用 `--encrypt` 时会按 `.encrypted` 文件名对账；若配合 `--checksum`，会对**加密后的字节流**做校验。
+- 启用 `--encrypt` 时会按 `.encrypted` 规则对账。
+- 启用 `--encrypt-filename` 时会自动进行文件名解密后比对。
+- 如果启用 `--checksum`，会对**加密后的字节流**与远端 MD5 做校验。
 - 不修改状态文件，旧状态文件不受影响（平滑兼容）。
 
 ## 5) Docker Compose 运行（推荐）
