@@ -191,14 +191,14 @@ func decryptSingle(inputPath string, outputPath string, password string, deleteA
 
 func main() {
 	inputPath := flag.String("i", "", "输入 .encrypted 文件路径")
-	outputPath := flag.String("o", "", "输出文件路径")
+	outputPath := flag.String("o", "", "输出文件/目录路径（可选，默认源目录）")
 	password := flag.String("p", "", "解密口令")
 	recursive := flag.Bool("r", false, "输入为目录时递归解密")
 	deleteAfter := flag.Bool("d", false, "解密成功后删除源文件")
 	flag.Parse()
 
-	if *inputPath == "" || *outputPath == "" || *password == "" {
-		fmt.Fprintln(os.Stderr, "用法: decryptor -i <input> -o <output> -p <password> [-r] [-d]")
+	if *inputPath == "" || *password == "" {
+		fmt.Fprintln(os.Stderr, "用法: decryptor -i <input> [-o <output>] -p <password> [-r] [-d]")
 		os.Exit(2)
 	}
 
@@ -209,6 +209,9 @@ func main() {
 	}
 
 	if info.IsDir() {
+		if *outputPath == "" {
+			*outputPath = *inputPath
+		}
 		if !*recursive {
 			fmt.Fprintln(os.Stderr, "输入为目录时需要指定 -r")
 			os.Exit(2)
@@ -270,9 +273,13 @@ func main() {
 		return
 	}
 
-	fileOut := *outputPath
-	if outInfo, err := os.Stat(*outputPath); err == nil && outInfo.IsDir() {
-		outPath, err := outputPathForInput(*inputPath, *outputPath, filepath.Dir(*inputPath))
+	outputBase := *outputPath
+	if outputBase == "" {
+		outputBase = filepath.Dir(*inputPath)
+	}
+	fileOut := outputBase
+	if outInfo, err := os.Stat(outputBase); err == nil && outInfo.IsDir() {
+		outPath, err := outputPathForInput(*inputPath, outputBase, filepath.Dir(*inputPath))
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "计算输出路径失败:", err)
 			os.Exit(1)
