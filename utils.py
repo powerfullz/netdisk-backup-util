@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import time
 from typing import Iterable, Optional, Tuple
 
 DEFAULT_STATE_PATH = "./data/netdisk_backup_state.json"
+DEFAULT_FAILED_UPLOADS_PATH = "./data/failed_uploads.json"
 
 
 def now_ts() -> int:
@@ -36,6 +38,83 @@ def load_state(path: str) -> dict:
 	"""读取状态文件并保证返回 dict。"""
 	state = read_json(path)
 	return state if isinstance(state, dict) else {}
+
+
+def load_failed_uploads(path: str) -> dict:
+	"""读取失败上传记录并保证返回标准结构。"""
+	data = read_json(path)
+	if not isinstance(data, dict):
+		data = {}
+	items = data.get("items")
+	if not isinstance(items, dict):
+		items = {}
+	data["items"] = items
+	data.setdefault("version", 1)
+	return data
+
+
+def _failed_upload_key(local_path: str, remote_path: str) -> str:
+	return f"{local_path}|{remote_path}"
+
+
+def record_failed_upload(
+	path: str,
+	*,
+	local_path: str,
+	remote_path: str,
+	rel_path: str,
+	encrypt: bool,
+	mtime_ns: int,
+	size: int,
+	error: str,
+) -> None:
+	"""记录失败上传条目（存在则累加 attempts）。"""
+	data = load_failed_uploads(path)
+	items = data["items"]
+	key = _failed_upload_key(local_path, remote_path)
+	prev = items.get(key) if isinstance(items, dict) else None
+	attempts = int(prev.get("attempts") or 0) + 1 if isinstance(prev, dict) else 1
+	first_failed_at = (
+		int(prev.get("first_failed_at") or 0) if isinstance(prev, dict) else 0
+	)
+	if not first_failed_at:
+		first_failed_at = now_ts()
+	items[key] = {
+		"local_path": local_path,
+		"remote_path": remote_path,
+		"rel_path": rel_path,
+		"encrypt": bool(encrypt),
+		"mtime_ns": int(mtime_ns),
+		"size": int(size),
+		"attempts": attempts,
+		"last_error": str(error),
+		"first_failed_at": first_failed_at,
+		"updated_at": now_ts(),
+	}
+	write_json(path, data)
+
+
+def remove_failed_upload(path: str, local_path: str, remote_path: str) -> bool:
+	"""移除失败记录；若有变更则返回 True。"""
+	data = load_failed_uploads(path)
+	items = data.get("items")
+	if not isinstance(items, dict):
+		return False
+	key = _failed_upload_key(local_path, remote_path)
+	if key not in items:
+		return False
+	items.pop(key, None)
+	write_json(path, data)
+	return True
+
+
+def iter_failed_upload_items(path: str) -> list[dict]:
+	"""返回失败上传条目列表。"""
+	data = load_failed_uploads(path)
+	items = data.get("items")
+	if not isinstance(items, dict):
+		return []
+	return list(items.values())
 
 
 def load_json_config(path: str) -> dict:
@@ -114,6 +193,11 @@ def write_json(path: str, data: dict) -> None:
 	with open(tmp, "w", encoding="utf-8") as f:
 		json.dump(data, f, ensure_ascii=False, indent=2)
 	os.replace(tmp, path)
+
+
+def _snapshot_state(state: dict) -> dict:
+	"""创建状态的深拷贝快照，避免并发写入期间被修改。"""
+	return copy.deepcopy(state)
 
 
 def iter_file_chunks(path: str, chunk_size: int) -> Iterable[bytes]:

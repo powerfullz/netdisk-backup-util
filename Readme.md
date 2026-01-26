@@ -183,6 +183,16 @@ JSON 配置示例：
 
 ## 6) 常见问题排查
 
+## 7) 测试
+
+默认测试入口：
+
+- `python -m unittest`
+
+也可显式发现并运行：
+
+- `python -m unittest discover -s tests -p "test_*.py"`
+
 ### 401 / invalid_access_token
 
 - `access_token` 过期：脚本会优先用 `refresh_token` 自动刷新

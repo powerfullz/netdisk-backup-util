@@ -16,12 +16,16 @@ from auth_flow import refresh_access_token_if_needed
 from uploader import ensure_remote_dir, upload_file
 from utils import (
     DEFAULT_STATE_PATH,
+	DEFAULT_FAILED_UPLOADS_PATH,
 	now_ts, load_state,
     write_json,
+	record_failed_upload,
+	remove_failed_upload,
     _to_relative_path,
     _to_remote_relative,
     _wait_for_stable_stat,
     _ensure_str_path,
+	_snapshot_state,
 	is_timeout_error,
 	summarize_api_result,
 )
@@ -90,6 +94,7 @@ class WatchConfig:
 	password: Optional[str] = None
 	async_concurrency: int = 3
 	state_path: str = DEFAULT_STATE_PATH
+	failed_log_path: str = DEFAULT_FAILED_UPLOADS_PATH
 	request_timeout: float = 60.0
 	retry_times: int = 3
 	retry_delay: float = 1.0
@@ -112,6 +117,7 @@ class UploadTask:
 _batch_timer = None
 _pending_events: Dict[str, UploadTask] = {}
 _last_event_time: Dict[str, float] = {}
+_failed_log_lock = threading.Lock()
 
 
 def _normalize_exclude_item(watch_dir: str, raw_item: str) -> Optional[str]:
@@ -198,12 +204,32 @@ def _build_watch_cfg(cfg: WatchConfig, watch_dir: str, excludes: Tuple[str, ...]
 		password=cfg.password,
 		async_concurrency=cfg.async_concurrency,
 		state_path=cfg.state_path,
+		failed_log_path=cfg.failed_log_path,
 		request_timeout=cfg.request_timeout,
 		retry_times=cfg.retry_times,
 		retry_delay=cfg.retry_delay,
 		batch_size=cfg.batch_size,
 		batch_delay=cfg.batch_delay,
 	)
+
+
+def _record_failed_upload(cfg: WatchConfig, task: UploadTask, exc: Exception) -> None:
+	with _failed_log_lock:
+		record_failed_upload(
+			cfg.failed_log_path,
+			local_path=task.local_path,
+			remote_path=task.remote_path,
+			rel_path=task.rel_path,
+			encrypt=task.encrypt,
+			mtime_ns=task.stable_info[0],
+			size=task.stable_info[1],
+			error=str(exc),
+		)
+
+
+def _clear_failed_upload(cfg: WatchConfig, task: UploadTask) -> None:
+	with _failed_log_lock:
+		remove_failed_upload(cfg.failed_log_path, task.local_path, task.remote_path)
 
 
 @dataclass
@@ -265,6 +291,8 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 	state = load_state(state_path)
 	if not state.get("version"):
 		state["version"] = 1
+
+	state_lock = threading.Lock()
 
 	# 创建状态更新队列和停止事件
 	state_queue = queue.Queue()
@@ -330,13 +358,13 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 			normalized_excludes = _normalize_excludes(abs_dir, list(excludes))
 			mapping_cfg = _build_watch_cfg(cfg, abs_dir, normalized_excludes)
 
-			_initial_full_sync(mapping_cfg, abs_dir, remote_base, state, root_key, root_state, state_path, state_queue)
+			_initial_full_sync(mapping_cfg, abs_dir, remote_base, state, root_key, root_state, state_path, state_queue, state_lock)
 
 			ctx = HandlerContext(
 				cfg=mapping_cfg,
 				lock=threading.Lock(),
 				last_seen={},
-				state_lock=threading.Lock(),
+				state_lock=state_lock,
 				state=state,
 				root_key=root_key,
 				base_remote=remote_base,
@@ -450,6 +478,7 @@ def _initial_full_sync(
 	root_state: dict,
 	state_path: str,
 	state_queue: queue.Queue,
+	state_lock: threading.Lock,
 ) -> None:
 	access_token = refresh_access_token_if_needed(
 		cfg.client_id,
@@ -470,7 +499,6 @@ def _initial_full_sync(
 	# 边遍历边提交上传任务，避免一次性收集全部文件
 	try:
 		pending = set()
-		lock = threading.Lock()
 		max_workers = max(cfg.async_concurrency, 1)
 		max_pending = max_workers * 4
 		uploaded_count = 0
@@ -479,15 +507,18 @@ def _initial_full_sync(
 			nonlocal uploaded_count
 			try:
 				res = fut.result()
-				with lock:
+				with state_lock:
 					_update_state(state, root_key, task.rel_path, task.stable_info, task.encrypt)
-					state_queue.put(('UPDATE_STATE', state.copy()))
+					snapshot = _snapshot_state(state)
+					state_queue.put(('UPDATE_STATE', snapshot))
+				_clear_failed_upload(cfg, task)
 				uploaded_count += 1
 				print(f"已上传: {task.local_path} -> {task.remote_path}")
 				if isinstance(res, dict) and res:
 					print(f"上传结果：{summarize_api_result(res)}")
 			except Exception as exc:
 				print(f"首次全量上传失败: {task.local_path} ({exc})")
+				_record_failed_upload(cfg, task, exc)
 
 		with ThreadPoolExecutor(max_workers=max_workers) as executor:
 			for local_path, rel_path in _iter_files_fast(watch_dir, cfg.exclude):
@@ -530,7 +561,9 @@ def _initial_full_sync(
 	root_state["initialized"] = True
 	root_state["updated_at"] = now_ts()
 	# 将状态更新加入队列，而不是立即写入磁盘
-	state_queue.put(('UPDATE_STATE', state.copy()))
+	with state_lock:
+		snapshot = _snapshot_state(state)
+		state_queue.put(('UPDATE_STATE', snapshot))
 
 
 def _add_to_batch_upload(ctx: HandlerContext, path: str, rel_path: str, stable: Tuple[int, int], event_type: str = 'modified') -> None:
@@ -619,12 +652,15 @@ def process_current_batch(ctx: HandlerContext) -> None:
 				res = future.result()
 				with ctx.state_lock:
 					_update_state(ctx.state, ctx.root_key, task.rel_path, task.stable_info, task.encrypt)
-					ctx.state_queue.put(('UPDATE_STATE', ctx.state.copy()))
+					snapshot = _snapshot_state(ctx.state)
+					ctx.state_queue.put(('UPDATE_STATE', snapshot))
+				_clear_failed_upload(ctx.cfg, task)
 				print(f"已上传: {task.local_path} -> {task.remote_path}")
 				if isinstance(res, dict) and res:
 					print(f"上传结果：{summarize_api_result(res)}")
 			except Exception as exc:
 				print(f"上传失败: {task.local_path} ({exc})")
+				_record_failed_upload(ctx.cfg, task, exc)
 
 
 def _upload_single_file_with_retry(cfg: WatchConfig, access_token: str, task: UploadTask):
@@ -632,7 +668,15 @@ def _upload_single_file_with_retry(cfg: WatchConfig, access_token: str, task: Up
 	return _upload_with_retry(cfg, access_token, task.local_path, task.remote_path)
 
 
-def batch_upload_files(cfg: WatchConfig, file_list, state, root_key, state_queue, base_remote: str = ""):
+def batch_upload_files(
+	cfg: WatchConfig,
+	file_list,
+	state,
+	root_key,
+	state_queue,
+	state_lock: threading.Lock,
+	base_remote: str = "",
+):
 	"""批量上传文件列表"""
 	access_token = refresh_access_token_if_needed(
 		cfg.client_id,
@@ -666,14 +710,17 @@ def batch_upload_files(cfg: WatchConfig, file_list, state, root_key, state_queue
 			task = future_to_task[future]
 			try:
 				res = future.result()
-				with threading.Lock():  # 使用临时锁，因为在批量同步中没有state_lock
+				with state_lock:
 					_update_state(state, root_key, task.rel_path, task.stable_info, task.encrypt)
-					state_queue.put(('UPDATE_STATE', state.copy()))
+					snapshot = _snapshot_state(state)
+					state_queue.put(('UPDATE_STATE', snapshot))
+				_clear_failed_upload(cfg, task)
 				print(f"已上传: {task.local_path} -> {task.remote_path}")
 				if isinstance(res, dict) and res:
 					print(f"上传结果：{summarize_api_result(res)}")
 			except Exception as exc:
 				print(f"上传失败: {task.local_path} ({exc})")
+				_record_failed_upload(cfg, task, exc)
 
 
 def _upload_with_retry(

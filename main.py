@@ -14,7 +14,15 @@ from auth_flow import login_device_code, refresh_access_token_if_needed
 from encryption import decrypt_file
 from uploader import upload_file
 from watcher import WatchConfig, watch_directory, watch_directories
-from utils import load_env, load_json_config, summarize_api_result
+from utils import (
+	DEFAULT_FAILED_UPLOADS_PATH,
+	iter_failed_upload_items,
+	load_env,
+	load_json_config,
+	record_failed_upload,
+	remove_failed_upload,
+	summarize_api_result,
+)
 
 
 @dataclass(frozen=True)
@@ -105,6 +113,12 @@ def build_parser() -> argparse.ArgumentParser:
 	p_watch.add_argument("--encrypt", action="store_true", help="启用 AES-128 加密并自动追加 .encrypted")
 	p_watch.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
 
+	p_retry = sub.add_parser("retry-failed", help="重新上传失败的项目（从 JSON 记录中读取）")
+	p_retry.add_argument("--file", default=DEFAULT_FAILED_UPLOADS_PATH, help="失败记录 JSON 路径（默认 ./data/failed_uploads.json）")
+	p_retry.add_argument("--limit", type=int, default=0, help="限制重试条目数量（默认 0 表示不限）")
+	p_retry.add_argument("--chunk-size", type=int, default=4 * 1024 * 1024, help="分片大小（默认 4MB）")
+	p_retry.add_argument("--concurrency", type=int, default=3, help="分片并发上传数（默认 3）")
+
 	return p
 
 
@@ -183,19 +197,37 @@ def main(argv: Optional[list[str]] = None) -> int:
 		# 上传单文件（可选加密）
 		access_token = refresh_access_token_if_needed(cfg.client_id, cfg.client_secret, cfg.token_cache)
 		password = _require_encryption_password(cfg) if args.encrypt else None
-		res = upload_file(
-			cfg.app_name,
-			access_token,
-			args.local,
-			args.remote,
-			chunk_size=args.chunk_size,
-			encrypt=args.encrypt,
-			password=password,
-			async_concurrency=args.concurrency,
-		)
-		print("上传结果：")
-		print(summarize_api_result(res) if isinstance(res, dict) else res)
-		return 0
+		try:
+			res = upload_file(
+				cfg.app_name,
+				access_token,
+				args.local,
+				args.remote,
+				chunk_size=args.chunk_size,
+				encrypt=args.encrypt,
+				password=password,
+				async_concurrency=args.concurrency,
+			)
+			print("上传结果：")
+			print(summarize_api_result(res) if isinstance(res, dict) else res)
+			return 0
+		except Exception as exc:
+			try:
+				st = os.stat(args.local)
+				mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+			except Exception:
+				mtime_ns, size = 0, 0
+			record_failed_upload(
+				DEFAULT_FAILED_UPLOADS_PATH,
+				local_path=os.path.abspath(args.local),
+				remote_path=args.remote,
+				rel_path=os.path.basename(args.local),
+				encrypt=bool(args.encrypt),
+				mtime_ns=mtime_ns,
+				size=size,
+				error=str(exc),
+			)
+			raise
 
 	if args.cmd == "decrypt":
 		# 解密文件/目录（支持多输入），可选删除源文件
@@ -255,6 +287,86 @@ def main(argv: Optional[list[str]] = None) -> int:
 					async_concurrency=args.concurrency,
 				)
 			)
+		return 0
+
+	if args.cmd == "retry-failed":
+		failed_path = os.path.abspath(args.file)
+		items = iter_failed_upload_items(failed_path)
+		if not items:
+			print("没有需要重试的失败项。")
+			return 0
+		limit = max(int(args.limit or 0), 0)
+		if limit:
+			items = items[:limit]
+		access_token = refresh_access_token_if_needed(cfg.client_id, cfg.client_secret, cfg.token_cache)
+		password = cfg.encryption_password or ""
+		success_count = 0
+		for item in items:
+			local_path = str(item.get("local_path") or "")
+			remote_path = str(item.get("remote_path") or "")
+			if not local_path or not remote_path:
+				continue
+			if not os.path.isfile(local_path):
+				record_failed_upload(
+					failed_path,
+					local_path=local_path,
+					remote_path=remote_path,
+					rel_path=str(item.get("rel_path") or os.path.basename(local_path)),
+					encrypt=bool(item.get("encrypt")),
+					mtime_ns=int(item.get("mtime_ns") or 0),
+					size=int(item.get("size") or 0),
+					error="本地文件不存在，跳过重试",
+				)
+				print(f"跳过（本地文件不存在）：{local_path}")
+				continue
+			need_encrypt = bool(item.get("encrypt"))
+			if need_encrypt and not password.strip():
+				record_failed_upload(
+					failed_path,
+					local_path=local_path,
+					remote_path=remote_path,
+					rel_path=str(item.get("rel_path") or os.path.basename(local_path)),
+					encrypt=True,
+					mtime_ns=int(item.get("mtime_ns") or 0),
+					size=int(item.get("size") or 0),
+					error="缺少加密密码，无法重试",
+				)
+				print(f"跳过（缺少加密密码）：{local_path}")
+				continue
+			try:
+				res = upload_file(
+					cfg.app_name,
+					access_token,
+					local_path,
+					remote_path,
+					chunk_size=args.chunk_size,
+					encrypt=need_encrypt,
+					password=password if need_encrypt else None,
+					async_concurrency=args.concurrency,
+				)
+				remove_failed_upload(failed_path, local_path, remote_path)
+				success_count += 1
+				print(f"重试成功：{local_path} -> {remote_path}")
+				if isinstance(res, dict) and res:
+					print(f"上传结果：{summarize_api_result(res)}")
+			except Exception as exc:
+				try:
+					st = os.stat(local_path)
+					mtime_ns, size = int(st.st_mtime_ns), int(st.st_size)
+				except Exception:
+					mtime_ns, size = int(item.get("mtime_ns") or 0), int(item.get("size") or 0)
+				record_failed_upload(
+					failed_path,
+					local_path=local_path,
+					remote_path=remote_path,
+					rel_path=str(item.get("rel_path") or os.path.basename(local_path)),
+					encrypt=need_encrypt,
+					mtime_ns=mtime_ns,
+					size=size,
+					error=str(exc),
+				)
+				print(f"重试失败：{local_path} ({exc})")
+		print(f"重试完成，成功 {success_count} 个，剩余失败 {len(iter_failed_upload_items(failed_path))} 个")
 		return 0
 
 	raise SystemExit("未知命令")
