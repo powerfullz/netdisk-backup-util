@@ -1,6 +1,6 @@
 import unittest
 
-from utils import _snapshot_state
+from utils import snapshot_state
 
 
 class TestSnapshotState(unittest.TestCase):
@@ -15,7 +15,7 @@ class TestSnapshotState(unittest.TestCase):
 				}
 			}
 		}
-		snapshot = _snapshot_state(state)
+		snapshot = snapshot_state(state)
 
 		self.assertIsNot(snapshot, state)
 		self.assertIsNot(snapshot["roots"], state["roots"])

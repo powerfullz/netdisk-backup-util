@@ -13,7 +13,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from auth_flow import refresh_access_token_if_needed
-from uploader import ensure_remote_dir, upload_file
+from uploader import ensure_remote_dir, run_upload_tasks, upload_task_with_retry, UploadTask
 from utils import (
     DEFAULT_STATE_PATH,
 	DEFAULT_FAILED_UPLOADS_PATH,
@@ -21,12 +21,14 @@ from utils import (
     write_json,
 	record_failed_upload,
 	remove_failed_upload,
-    _to_relative_path,
-    _to_remote_relative,
-    _wait_for_stable_stat,
-    _ensure_str_path,
-	_snapshot_state,
-	is_timeout_error,
+	iter_files_fast,
+	normalize_excludes,
+	is_excluded,
+	to_relative_path,
+	to_remote_relative,
+	wait_for_stable_stat,
+	ensure_str_path,
+	snapshot_state,
 	summarize_api_result,
 )
 
@@ -102,93 +104,11 @@ class WatchConfig:
 	batch_delay: float = 2.0  # 批量上传延迟（秒）
 
 
-@dataclass(frozen=True)
-class UploadTask:
-	local_path: str
-	remote_path: str
-	rel_path: str
-	stable_info: Tuple[int, int]
-	encrypt: bool
-	timestamp: float
-	event_type: str
-
-
 # 全局上传任务队列和线程池
 _batch_timer = None
 _pending_events: Dict[str, UploadTask] = {}
 _last_event_time: Dict[str, float] = {}
 _failed_log_lock = threading.Lock()
-
-
-def _normalize_exclude_item(watch_dir: str, raw_item: str) -> Optional[str]:
-	item = (raw_item or "").strip()
-	if not item:
-		return None
-	item = item.replace("\\", "/")
-	if os.path.isabs(item):
-		return _to_relative_path(watch_dir, item)
-	while item.startswith("./") or item.startswith(".\\"):
-		item = item[2:]
-	item = item.replace("\\", "/")
-	base = os.path.basename(os.path.normpath(watch_dir)).replace("\\", "/")
-	item_cmp = item.lower() if os.name == "nt" else item
-	base_cmp = base.lower() if os.name == "nt" else base
-	if base and (item_cmp == base_cmp or item_cmp.startswith(base_cmp + "/")):
-		item = item[len(base):].lstrip("/")
-	return item or None
-
-
-def _normalize_excludes(watch_dir: str, excludes: Tuple[str, ...] | list[str]) -> Tuple[str, ...]:
-	seen: set[str] = set()
-	items: list[str] = []
-	for raw in excludes:
-		normalized = _normalize_exclude_item(watch_dir, raw)
-		if not normalized:
-			continue
-		normalized = normalized.strip("/")
-		if normalized and normalized not in seen:
-			seen.add(normalized)
-			items.append(normalized)
-	return tuple(items)
-
-
-def _is_excluded(rel_path: str, excludes: Tuple[str, ...]) -> bool:
-	if not rel_path or not excludes:
-		return False
-	path = rel_path.replace("\\", "/").strip("/")
-	for ex in excludes:
-		if not ex:
-			continue
-		if path == ex:
-			return True
-		if path.startswith(ex + "/"):
-			return True
-	return False
-
-
-def _iter_files_fast(watch_dir: str, excludes: Tuple[str, ...]) -> Iterator[Tuple[str, str]]:
-	stack: list[Tuple[str, str]] = [(watch_dir, "")]
-	while stack:
-		abs_dir, rel_dir = stack.pop()
-		try:
-			with os.scandir(abs_dir) as it:
-				for entry in it:
-					name = entry.name
-					if not name or name in (".", ".."):
-						continue
-					rel_path = f"{rel_dir}/{name}" if rel_dir else name
-					rel_path = rel_path.replace("\\", "/")
-					if entry.is_dir(follow_symlinks=False):
-						if _is_excluded(rel_path, excludes):
-							continue
-						stack.append((entry.path, rel_path))
-						continue
-					if entry.is_file(follow_symlinks=False):
-						if _is_excluded(rel_path, excludes):
-							continue
-						yield entry.path, rel_path
-		except PermissionError:
-			continue
 
 
 def _build_watch_cfg(cfg: WatchConfig, watch_dir: str, excludes: Tuple[str, ...] = ()) -> WatchConfig:
@@ -247,15 +167,15 @@ class HandlerContext:
 def _handle_event(ctx: HandlerContext, event: FileSystemEvent) -> None:
 	if event.is_directory:
 		return
-	path = _ensure_str_path(event.src_path)
+	path = ensure_str_path(event.src_path)
 	if not os.path.isfile(path):
 		return
-	rel_path = _to_relative_path(ctx.cfg.watch_dir, path)
+	rel_path = to_relative_path(ctx.cfg.watch_dir, path)
 	if not rel_path:
 		return
-	if _is_excluded(rel_path, ctx.cfg.exclude):
+	if is_excluded(rel_path, ctx.cfg.exclude):
 		return
-	stable = _wait_for_stable_stat(path)
+	stable = wait_for_stable_stat(path)
 	if not stable:
 		return
 	with ctx.lock:
@@ -338,7 +258,7 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 
 	def _handle_stop_signal(signum, frame) -> None:
 		if not stop_event.is_set():
-			print("收到停止信号，正在优雅退出...")
+			print("收到停止信号，正在退出...")
 		stop_event.set()
 
 	try:
@@ -355,7 +275,7 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 			remote_base = base_remote or os.path.basename(os.path.normpath(abs_dir))
 			root_key = abs_dir
 			root_state = _ensure_root_state(state, root_key, remote_base, cfg.encrypt)
-			normalized_excludes = _normalize_excludes(abs_dir, list(excludes))
+			normalized_excludes = normalize_excludes(abs_dir, list(excludes))
 			mapping_cfg = _build_watch_cfg(cfg, abs_dir, normalized_excludes)
 
 			_initial_full_sync(mapping_cfg, abs_dir, remote_base, state, root_key, root_state, state_path, state_queue, state_lock)
@@ -509,7 +429,7 @@ def _initial_full_sync(
 				res = fut.result()
 				with state_lock:
 					_update_state(state, root_key, task.rel_path, task.stable_info, task.encrypt)
-					snapshot = _snapshot_state(state)
+					snapshot = snapshot_state(state)
 					state_queue.put(('UPDATE_STATE', snapshot))
 				_clear_failed_upload(cfg, task)
 				uploaded_count += 1
@@ -521,8 +441,8 @@ def _initial_full_sync(
 				_record_failed_upload(cfg, task, exc)
 
 		with ThreadPoolExecutor(max_workers=max_workers) as executor:
-			for local_path, rel_path in _iter_files_fast(watch_dir, cfg.exclude):
-				stable = _wait_for_stable_stat(local_path)
+			for local_path, rel_path in iter_files_fast(watch_dir, cfg.exclude):
+				stable = wait_for_stable_stat(local_path)
 				if not stable:
 					continue
 				if _should_skip_upload(state, root_key, rel_path, stable, cfg.encrypt):
@@ -537,7 +457,7 @@ def _initial_full_sync(
 					timestamp=time.time(),
 					event_type='created'
 				)
-				fut = executor.submit(_upload_single_file_with_retry, cfg, access_token, task)
+				fut = executor.submit(upload_task_with_retry, cfg, access_token, task)
 				pending.add((fut, task))
 				if len(pending) >= max_pending:
 					done, _ = wait([p[0] for p in pending], return_when=FIRST_COMPLETED)
@@ -562,7 +482,7 @@ def _initial_full_sync(
 	root_state["updated_at"] = now_ts()
 	# 将状态更新加入队列，而不是立即写入磁盘
 	with state_lock:
-		snapshot = _snapshot_state(state)
+		snapshot = snapshot_state(state)
 		state_queue.put(('UPDATE_STATE', snapshot))
 
 
@@ -574,7 +494,7 @@ def _add_to_batch_upload(ctx: HandlerContext, path: str, rel_path: str, stable: 
 	_last_event_time[path] = time.time()
 	
 	# 创建上传任务
-	rel_remote = _to_remote_relative(ctx.cfg.watch_dir, ctx.base_remote, path)
+	rel_remote = to_remote_relative(ctx.cfg.watch_dir, ctx.base_remote, path)
 	if not rel_remote:
 		return
 	
@@ -639,120 +559,24 @@ def process_current_batch(ctx: HandlerContext) -> None:
 		cfg.token_cache,
 	)
 	
-	# 使用线程池并发上传
-	with ThreadPoolExecutor(max_workers=min(len(upload_tasks), cfg.async_concurrency)) as executor:
-		future_to_task = {
-			executor.submit(_upload_single_file_with_retry, cfg, access_token, task): task
-			for task in upload_tasks
-		}
-		
-		for future in as_completed(future_to_task):
-			task = future_to_task[future]
-			try:
-				res = future.result()
-				with ctx.state_lock:
-					_update_state(ctx.state, ctx.root_key, task.rel_path, task.stable_info, task.encrypt)
-					snapshot = _snapshot_state(ctx.state)
-					ctx.state_queue.put(('UPDATE_STATE', snapshot))
-				_clear_failed_upload(ctx.cfg, task)
-				print(f"已上传: {task.local_path} -> {task.remote_path}")
-				if isinstance(res, dict) and res:
-					print(f"上传结果：{summarize_api_result(res)}")
-			except Exception as exc:
-				print(f"上传失败: {task.local_path} ({exc})")
-				_record_failed_upload(ctx.cfg, task, exc)
+	def _on_success(task: UploadTask, res: dict) -> None:
+		with ctx.state_lock:
+			_update_state(ctx.state, ctx.root_key, task.rel_path, task.stable_info, task.encrypt)
+			snapshot = snapshot_state(ctx.state)
+			ctx.state_queue.put(('UPDATE_STATE', snapshot))
+		_clear_failed_upload(ctx.cfg, task)
+		print(f"已上传: {task.local_path} -> {task.remote_path}")
+		if isinstance(res, dict) and res:
+			print(f"上传结果：{summarize_api_result(res)}")
 
+	def _on_failure(task: UploadTask, exc: Exception) -> None:
+		print(f"上传失败: {task.local_path} ({exc})")
+		_record_failed_upload(ctx.cfg, task, exc)
 
-def _upload_single_file_with_retry(cfg: WatchConfig, access_token: str, task: UploadTask):
-	"""带重试机制的单文件上传"""
-	return _upload_with_retry(cfg, access_token, task.local_path, task.remote_path)
-
-
-def batch_upload_files(
-	cfg: WatchConfig,
-	file_list,
-	state,
-	root_key,
-	state_queue,
-	state_lock: threading.Lock,
-	base_remote: str = "",
-):
-	"""批量上传文件列表"""
-	access_token = refresh_access_token_if_needed(
-		cfg.client_id,
-		cfg.client_secret,
-		cfg.token_cache,
+	run_upload_tasks(
+		cfg,
+		access_token,
+		upload_tasks,
+		on_success=_on_success,
+		on_failure=_on_failure,
 	)
-	
-	# 准备上传任务
-	upload_tasks = []
-	for local_path, rel_path, stable in file_list:
-		remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
-		task = UploadTask(
-			local_path=local_path,
-			remote_path=remote_rel,
-			rel_path=rel_path,
-			stable_info=stable,
-			encrypt=cfg.encrypt,
-			timestamp=time.time(),
-			event_type='created'
-		)
-		upload_tasks.append(task)
-	
-	# 使用线程池并发上传
-	with ThreadPoolExecutor(max_workers=min(len(upload_tasks), cfg.async_concurrency)) as executor:
-		future_to_task = {
-			executor.submit(_upload_single_file_with_retry, cfg, access_token, task): task
-			for task in upload_tasks
-		}
-		
-		for future in as_completed(future_to_task):
-			task = future_to_task[future]
-			try:
-				res = future.result()
-				with state_lock:
-					_update_state(state, root_key, task.rel_path, task.stable_info, task.encrypt)
-					snapshot = _snapshot_state(state)
-					state_queue.put(('UPDATE_STATE', snapshot))
-				_clear_failed_upload(cfg, task)
-				print(f"已上传: {task.local_path} -> {task.remote_path}")
-				if isinstance(res, dict) and res:
-					print(f"上传结果：{summarize_api_result(res)}")
-			except Exception as exc:
-				print(f"上传失败: {task.local_path} ({exc})")
-				_record_failed_upload(cfg, task, exc)
-
-
-def _upload_with_retry(
-	cfg: WatchConfig,
-	access_token: str,
-	local_path: str,
-	remote_path: str,
-) -> dict:
-	last_exc: Exception | None = None
-	for attempt in range(1, max(cfg.retry_times, 1) + 1):
-		try:
-			return upload_file(
-				cfg.app_name,
-				access_token,
-				local_path,
-				remote_path,
-				chunk_size=cfg.chunk_size,
-				encrypt=cfg.encrypt,
-				password=cfg.password,
-				request_timeout=cfg.request_timeout,
-				async_concurrency=cfg.async_concurrency,
-			)
-		except KeyboardInterrupt:
-			print("检测到中断，停止上传。")
-			raise
-		except Exception as exc:  # pylint: disable=broad-except
-			last_exc = exc
-			if not is_timeout_error(exc) or attempt >= cfg.retry_times:
-				break
-			print(f"上传超时，准备重试（{attempt}/{cfg.retry_times}）：{local_path}")
-			time.sleep(max(cfg.retry_delay, 0.1) * attempt)
-
-	if last_exc is not None:
-		raise last_exc
-	return {}

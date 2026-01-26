@@ -5,16 +5,20 @@ import json
 import os
 import time
 import asyncio
+from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Callable, Iterable, Optional, Protocol, Tuple
 
 import openapi_client
 from openapi_client.api import filemanager_api, fileupload_api
 
+from auth_flow import refresh_access_token_if_needed
 from encryption import (
 	compute_encrypted_block_md5_list,
 	iter_encrypted_chunks,
 	prepare_encryption_meta,
 )
-from utils import compute_block_md5_list, iter_file_chunks, normalize_remote_path, summarize_api_result
+from utils import compute_block_md5_list, iter_file_chunks, normalize_remote_path, summarize_api_result, is_timeout_error
 
 
 def _format_bytes(num: float) -> str:
@@ -24,6 +28,44 @@ def _format_bytes(num: float) -> str:
 		num /= 1024
 		idx += 1
 	return f"{num:.2f}{units[idx]}"
+
+
+class UploadConfig(Protocol):
+	@property
+	def app_name(self) -> str: ...
+	@property
+	def client_id(self) -> str: ...
+	@property
+	def client_secret(self) -> str: ...
+	@property
+	def token_cache(self) -> str: ...
+	@property
+	def chunk_size(self) -> int: ...
+	@property
+	def encrypt(self) -> bool: ...
+	@property
+	def password(self) -> Optional[str]: ...
+	@property
+	def request_timeout(self) -> float | tuple[float, float] | None: ...
+	@property
+	def async_concurrency(self) -> int: ...
+	@property
+	def retry_times(self) -> int: ...
+	@property
+	def retry_delay(self) -> float: ...
+	@property
+	def batch_size(self) -> int: ...
+
+
+@dataclass(frozen=True)
+class UploadTask:
+	local_path: str
+	remote_path: str
+	rel_path: str
+	stable_info: Tuple[int, int]
+	encrypt: bool
+	timestamp: float
+	event_type: str
 
 
 def upload_file(
@@ -49,6 +91,111 @@ def upload_file(
 		request_timeout=request_timeout,
 		replace_on_conflict=True,
 		async_concurrency=async_concurrency,
+	)
+
+
+def upload_with_retry(
+	cfg: UploadConfig,
+	access_token: str,
+	local_path: str,
+	remote_path: str,
+) -> dict:
+	last_exc: Exception | None = None
+	for attempt in range(1, max(cfg.retry_times, 1) + 1):
+		try:
+			return upload_file(
+				cfg.app_name,
+				access_token,
+				local_path,
+				remote_path,
+				chunk_size=cfg.chunk_size,
+				encrypt=cfg.encrypt,
+				password=cfg.password,
+				request_timeout=cfg.request_timeout,
+				async_concurrency=cfg.async_concurrency,
+			)
+		except KeyboardInterrupt:
+			print("检测到中断，停止上传。")
+			raise
+		except Exception as exc:  # pylint: disable=broad-except
+			last_exc = exc
+			if not is_timeout_error(exc) or attempt >= cfg.retry_times:
+				break
+			print(f"上传超时，准备重试（{attempt}/{cfg.retry_times}）：{local_path}")
+			time.sleep(max(cfg.retry_delay, 0.1) * attempt)
+
+	if last_exc is not None:
+		raise last_exc
+	return {}
+
+
+def upload_task_with_retry(cfg: UploadConfig, access_token: str, task: UploadTask) -> dict:
+	"""带重试机制的单文件上传"""
+	return upload_with_retry(cfg, access_token, task.local_path, task.remote_path)
+
+
+def run_upload_tasks(
+	cfg: UploadConfig,
+	access_token: str,
+	upload_tasks: Iterable[UploadTask],
+	*,
+	on_success: Callable[[UploadTask, dict], None] | None = None,
+	on_failure: Callable[[UploadTask, Exception], None] | None = None,
+) -> None:
+	upload_tasks = list(upload_tasks)
+	if not upload_tasks:
+		return
+	with ThreadPoolExecutor(max_workers=min(len(upload_tasks), cfg.async_concurrency)) as executor:
+		future_to_task = {
+			executor.submit(upload_task_with_retry, cfg, access_token, task): task
+			for task in upload_tasks
+		}
+		for future in as_completed(future_to_task):
+			task = future_to_task[future]
+			try:
+				res = future.result()
+				if on_success:
+					on_success(task, res)
+			except Exception as exc:  # pylint: disable=broad-except
+				if on_failure:
+					on_failure(task, exc)
+
+
+def batch_upload_files(
+	cfg: UploadConfig,
+	file_list,
+	*,
+	base_remote: str = "",
+	on_success: Callable[[UploadTask, dict], None] | None = None,
+	on_failure: Callable[[UploadTask, Exception], None] | None = None,
+) -> None:
+	"""批量上传文件列表"""
+	access_token = refresh_access_token_if_needed(
+		cfg.client_id,
+		cfg.client_secret,
+		cfg.token_cache,
+	)
+
+	upload_tasks = []
+	for local_path, rel_path, stable in file_list:
+		remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
+		task = UploadTask(
+			local_path=local_path,
+			remote_path=remote_rel,
+			rel_path=rel_path,
+			stable_info=stable,
+			encrypt=cfg.encrypt,
+			timestamp=time.time(),
+			event_type="created",
+		)
+		upload_tasks.append(task)
+
+	run_upload_tasks(
+		cfg,
+		access_token,
+		upload_tasks,
+		on_success=on_success,
+		on_failure=on_failure,
 	)
 
 

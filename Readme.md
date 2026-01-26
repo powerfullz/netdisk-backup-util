@@ -153,6 +153,26 @@ JSON 配置示例：
 
 - `--concurrency`：分片并发上传数（默认 3）。
 
+## 4.3) 一致性校验（check）
+
+用于**手动对账**本地与远端文件一致性（不上传、不删除），适合周期性巡检。
+
+运行示例：
+
+- 使用 JSON 配置：`python main.py check --config backup_plan.json`
+- 单目录模式：`python main.py check --dir D:/Backup/Photos --remote photos`
+
+启用 checksum 校验（优先使用远端 `md5` 字段）：
+
+- `python main.py check --config backup_plan.json --checksum`
+
+说明：
+
+- 校验使用百度网盘 `fileinfo` 接口的返回字段（如 `size/server_mtime/md5`）。
+- 若远端未返回 `md5` 字段，会回退为 `size + server_mtime` 的一致性判断。
+- 启用 `--encrypt` 时会按 `.encrypted` 文件名对账；若配合 `--checksum`，会对**加密后的字节流**做校验。
+- 不修改状态文件，旧状态文件不受影响（平滑兼容）。
+
 ## 5) Docker Compose 运行（推荐）
 
 准备：

@@ -53,7 +53,7 @@ def load_failed_uploads(path: str) -> dict:
 	return data
 
 
-def _failed_upload_key(local_path: str, remote_path: str) -> str:
+def failed_upload_key(local_path: str, remote_path: str) -> str:
 	return f"{local_path}|{remote_path}"
 
 
@@ -71,7 +71,7 @@ def record_failed_upload(
 	"""记录失败上传条目（存在则累加 attempts）。"""
 	data = load_failed_uploads(path)
 	items = data["items"]
-	key = _failed_upload_key(local_path, remote_path)
+	key = failed_upload_key(local_path, remote_path)
 	prev = items.get(key) if isinstance(items, dict) else None
 	attempts = int(prev.get("attempts") or 0) + 1 if isinstance(prev, dict) else 1
 	first_failed_at = (
@@ -100,7 +100,7 @@ def remove_failed_upload(path: str, local_path: str, remote_path: str) -> bool:
 	items = data.get("items")
 	if not isinstance(items, dict):
 		return False
-	key = _failed_upload_key(local_path, remote_path)
+	key = failed_upload_key(local_path, remote_path)
 	if key not in items:
 		return False
 	items.pop(key, None)
@@ -137,7 +137,7 @@ def load_json_config(path: str) -> dict:
 		return {"watch": data}
 	return {}
 
-def _to_relative_path(root_dir: str, path: str) -> Optional[str]:
+def to_relative_path(root_dir: str, path: str) -> Optional[str]:
 	try:
 		rel_path = os.path.relpath(path, root_dir)
 	except ValueError:
@@ -148,14 +148,85 @@ def _to_relative_path(root_dir: str, path: str) -> Optional[str]:
 	return rel_path.replace(os.sep, "/") if rel_path else None
 
 
-def _to_remote_relative(root_dir: str, base_remote: str, path: str) -> Optional[str]:
-	rel_path = _to_relative_path(root_dir, path)
+def normalize_exclude_item(watch_dir: str, raw_item: str) -> Optional[str]:
+	item = (raw_item or "").strip()
+	if not item:
+		return None
+	item = item.replace("\\", "/")
+	if os.path.isabs(item):
+		item = to_relative_path(watch_dir, item) or item
+	while item.startswith("./") or item.startswith(".\\"):
+		item = item[2:]
+	item = item.replace("\\", "/")
+	base = os.path.basename(os.path.normpath(watch_dir)).replace("\\", "/")
+	item_cmp = item.lower() if os.name == "nt" else item
+	base_cmp = base.lower() if os.name == "nt" else base
+	if base and (item_cmp == base_cmp or item_cmp.startswith(base_cmp + "/")):
+		item = item[len(base):].lstrip("/")
+	return item or None
+
+
+def normalize_excludes(watch_dir: str, excludes: Iterable[str]) -> Tuple[str, ...]:
+	seen: set[str] = set()
+	items: list[str] = []
+	for raw in excludes:
+		normalized = normalize_exclude_item(watch_dir, raw)
+		if not normalized:
+			continue
+		normalized = normalized.strip("/")
+		if normalized and normalized not in seen:
+			seen.add(normalized)
+			items.append(normalized)
+	return tuple(items)
+
+
+def is_excluded(rel_path: str, excludes: Tuple[str, ...]) -> bool:
+	if not rel_path or not excludes:
+		return False
+	path = rel_path.replace("\\", "/").strip("/")
+	for ex in excludes:
+		if not ex:
+			continue
+		if path == ex:
+			return True
+		if path.startswith(ex + "/"):
+			return True
+	return False
+
+
+def iter_files_fast(watch_dir: str, excludes: Tuple[str, ...]) -> Iterable[Tuple[str, str]]:
+	stack: list[Tuple[str, str]] = [(watch_dir, "")]
+	while stack:
+		abs_dir, rel_dir = stack.pop()
+		try:
+			with os.scandir(abs_dir) as it:
+				for entry in it:
+					name = entry.name
+					if not name or name in (".", ".."):  # pragma: no cover
+						continue
+					rel_path = f"{rel_dir}/{name}" if rel_dir else name
+					rel_path = rel_path.replace("\\", "/")
+					if entry.is_dir(follow_symlinks=False):
+						if is_excluded(rel_path, excludes):
+							continue
+						stack.append((entry.path, rel_path))
+						continue
+					if entry.is_file(follow_symlinks=False):
+						if is_excluded(rel_path, excludes):
+							continue
+						yield entry.path, rel_path
+		except PermissionError:
+			continue
+
+
+def to_remote_relative(root_dir: str, base_remote: str, path: str) -> Optional[str]:
+	rel_path = to_relative_path(root_dir, path)
 	if not rel_path:
 		return None
 	return f"{base_remote}/{rel_path}" if base_remote else rel_path
 
 
-def _wait_for_stable_stat(path: str, *, attempts: int = 3, delay: float = 0.3) -> Optional[Tuple[int, int]]:
+def wait_for_stable_stat(path: str, *, attempts: int = 3, delay: float = 0.3) -> Optional[Tuple[int, int]]:
 	last: Optional[Tuple[int, int]] = None
 	for _ in range(attempts):
 		try:
@@ -170,7 +241,7 @@ def _wait_for_stable_stat(path: str, *, attempts: int = 3, delay: float = 0.3) -
 	return last
 
 
-def _ensure_str_path(
+def ensure_str_path(
 	path: str | bytes | bytearray | memoryview | os.PathLike[str] | os.PathLike[bytes],
 ) -> str:
 	path = os.fspath(path)
@@ -180,7 +251,7 @@ def _ensure_str_path(
 	return bytes(path).decode(encoding=sys.getfilesystemencoding(), errors="surrogateescape")
 
 
-def _ensure_parent_dir(path: str) -> None:
+def ensure_parent_dir(path: str) -> None:
 	parent = os.path.dirname(path)
 	if parent:
 		os.makedirs(parent, exist_ok=True)
@@ -188,14 +259,14 @@ def _ensure_parent_dir(path: str) -> None:
 
 def write_json(path: str, data: dict) -> None:
 	"""原子写入 JSON 文件（先写临时文件再替换）。"""
-	_ensure_parent_dir(path)
+	ensure_parent_dir(path)
 	tmp = path + ".tmp"
 	with open(tmp, "w", encoding="utf-8") as f:
 		json.dump(data, f, ensure_ascii=False, indent=2)
 	os.replace(tmp, path)
 
 
-def _snapshot_state(state: dict) -> dict:
+def snapshot_state(state: dict) -> dict:
 	"""创建状态的深拷贝快照，避免并发写入期间被修改。"""
 	return copy.deepcopy(state)
 
@@ -208,6 +279,14 @@ def iter_file_chunks(path: str, chunk_size: int) -> Iterable[bytes]:
 			if not chunk:
 				break
 			yield chunk
+
+
+def compute_file_md5(path: str, chunk_size: int = 4 * 1024 * 1024) -> str:
+	"""计算文件的全量 MD5（流式读取）。"""
+	hash_md5 = hashlib.md5()
+	for chunk in iter_file_chunks(path, chunk_size):
+		hash_md5.update(chunk)
+	return hash_md5.hexdigest()
 
 
 def compute_block_md5_list(path: str, chunk_size: int) -> tuple[list[str], int]:
