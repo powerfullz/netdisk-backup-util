@@ -15,4 +15,5 @@ __pycache__/
 backup_plan.json
 data/
 demo/
+tests/
 openapi_client/__pycache__/
