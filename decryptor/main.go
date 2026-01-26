@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -30,6 +31,9 @@ const (
 	aes128KeyLen     = 16
 
 	encryptedExt = ".encrypted"
+
+	filenameEncryptPrefix = "NDB64_"
+	filenameSalt          = "ND_FILENAME_SALT"
 )
 
 type encryptionMeta struct {
@@ -153,11 +157,51 @@ func decryptFile(inputPath string, outputPath string, password string) error {
 	return nil
 }
 
-func outputPathForInput(inputPath string, outputBase string, inputRoot string) (string, error) {
+func decryptName(encryptedName string, password string) string {
+	if !strings.HasPrefix(encryptedName, filenameEncryptPrefix) {
+		return encryptedName
+	}
+	encoded := encryptedName[len(filenameEncryptPrefix):]
+	// Python uses urlsafe_b64encode but rstrip("="). Go's RawURLEncoding handles this.
+	data, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		return encryptedName
+	}
+
+	key := deriveAES128Key(password, []byte(filenameSalt))
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return encryptedName
+	}
+	// Python: cipher = AES.new(key, AES.MODE_CTR, nonce=b"\x00" * 8)
+	// CTR mode counter is 16 bytes. Nonce (8 bytes) + Initial Counter (8 bytes).
+	iv := make([]byte, aes.BlockSize)
+	stream := cipher.NewCTR(block, iv)
+	decrypted := make([]byte, len(data))
+	stream.XORKeyStream(decrypted, data)
+	return string(decrypted)
+}
+
+func decryptPath(relPath string, password string) string {
+	parts := strings.Split(filepath.ToSlash(relPath), "/")
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		parts[i] = decryptName(part, password)
+	}
+	return filepath.FromSlash(strings.Join(parts, "/"))
+}
+
+func outputPathForInput(inputPath string, outputBase string, inputRoot string, password string) (string, error) {
 	rel, err := filepath.Rel(inputRoot, inputPath)
 	if err != nil {
 		return "", fmt.Errorf("计算相对路径失败: %w", err)
 	}
+
+	// 先解密路径组件
+	rel = decryptPath(rel, password)
+
 	if strings.HasSuffix(strings.ToLower(rel), encryptedExt) {
 		rel = rel[:len(rel)-len(encryptedExt)]
 	} else {
@@ -244,7 +288,7 @@ func main() {
 			if !strings.HasSuffix(strings.ToLower(d.Name()), encryptedExt) {
 				return nil
 			}
-			outPath, err := outputPathForInput(path, *outputPath, *inputPath)
+			outPath, err := outputPathForInput(path, *outputPath, *inputPath, *password)
 			if err != nil {
 				failed++
 				fmt.Fprintln(os.Stderr, "跳过文件:", err)
@@ -279,7 +323,7 @@ func main() {
 	}
 	fileOut := outputBase
 	if outInfo, err := os.Stat(outputBase); err == nil && outInfo.IsDir() {
-		outPath, err := outputPathForInput(*inputPath, outputBase, filepath.Dir(*inputPath))
+		outPath, err := outputPathForInput(*inputPath, outputBase, filepath.Dir(*inputPath), *password)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "计算输出路径失败:", err)
 			os.Exit(1)
