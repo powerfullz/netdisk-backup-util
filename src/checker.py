@@ -14,6 +14,7 @@ from encryption import (
 	prepare_encryption_meta,
 	decrypt_path,
 	encrypt_path,
+	ENCRYPTED_EXT,
 )
 from utils import (
 	compute_file_md5,
@@ -157,7 +158,13 @@ def check_directories(cfg: CheckConfig, mappings: list[tuple[str, str, Tuple[str
 		matched_remote_keys: set[str] = set()
 
 		for local_path, rel_path in iter_files_fast(abs_dir, normalized_excludes):
-			local_key = f"{rel_path}.encrypted" if do_encrypt else rel_path
+			# 如果启用了文件名加密，由于 decrypt_path 会去除 .encrypted 后缀，
+			# 此时 remote_index 的 key 就是原始相对路径。
+			if do_encrypt and not do_encrypt_fn:
+				local_key = f"{rel_path}{ENCRYPTED_EXT}"
+			else:
+				local_key = rel_path
+
 			remote_info = remote_index.get(local_key)
 			if not remote_info:
 				print(f"缺少远端文件: {rel_path}")

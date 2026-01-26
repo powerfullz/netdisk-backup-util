@@ -14,6 +14,19 @@ class TestFilenameEncryption(unittest.TestCase):
         decrypted = decrypt_name(encrypted, self.password)
         self.assertEqual(original_name, decrypted)
 
+    def test_name_encryption_with_suffix(self):
+        original_name = "hello_world.txt"
+        password = self.password
+        from encryption import ENCRYPTED_EXT
+        
+        # 模拟上传逻辑：加密名 + 后缀
+        enc_name = encrypt_name(original_name, password)
+        remote_name = enc_name + ENCRYPTED_EXT
+        
+        # 解密应去掉后缀并还原
+        decrypted = decrypt_name(remote_name, password)
+        self.assertEqual(decrypted, original_name)
+        
     def test_deterministic_encryption(self):
         name = "same_name.jpg"
         enc1 = encrypt_name(name, self.password)

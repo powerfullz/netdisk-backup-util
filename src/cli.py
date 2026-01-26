@@ -12,7 +12,7 @@ from typing import Optional
 
 from auth_flow import login_device_code, refresh_access_token_if_needed
 from checker import CheckConfig, check_directories
-from encryption import decrypt_file
+from encryption import decrypt_file, ENCRYPTED_EXT
 from uploader import upload_file
 from watcher import WatchConfig, watch_directory, watch_directories
 from utils import (
@@ -139,17 +139,19 @@ def _default_decrypt_output(input_path: str, password: str | None = None) -> str
 	dirname = os.path.dirname(input_path)
 	basename = os.path.basename(input_path)
 
-	# 1. 移除 .encrypted 后缀
-	has_ext = basename.endswith(".encrypted")
-	if has_ext:
-		basename = basename[: -len(".encrypted")]
-
-	# 2. 如果是加密的文件名，尝试解密
 	from encryption import FILENAME_ENCRYPT_PREFIX, decrypt_name
 
-	if password and basename.startswith(FILENAME_ENCRYPT_PREFIX):
-		basename = decrypt_name(basename, password)
-	elif not has_ext:
+	# 如果有密码，尝试调用 decrypt_name（它会自动处理 .encrypted 后缀和 NDB64_ 前缀）
+	if password:
+		decrypted = decrypt_name(basename, password)
+		if decrypted != basename:
+			return os.path.join(dirname, decrypted)
+
+	# 如果没有解密成功，或者是没有密码的情况，则回退到简单的后缀移除逻辑
+	has_ext = basename.endswith(ENCRYPTED_EXT)
+	if has_ext:
+		basename = basename[: -len(ENCRYPTED_EXT)]
+	else:
 		# 既没有后缀也不是加密文件名，追加 .decrypted
 		basename += ".decrypted"
 
@@ -166,7 +168,7 @@ def _iter_decrypt_files(inputs: list[str]) -> list[str]:
 			# 目录递归：仅处理 .encrypted 文件
 			for root, _, filenames in os.walk(path):
 				for name in filenames:
-					if not name.endswith(".encrypted"):
+					if not name.endswith(ENCRYPTED_EXT):
 						continue
 					full_path = os.path.join(root, name)
 					if full_path not in seen:
@@ -225,18 +227,31 @@ def main(argv: Optional[list[str]] = None) -> int:
 	if args.cmd == "upload":
 		# 上传单文件（可选加密）
 		access_token = refresh_access_token_if_needed(cfg.client_id, cfg.client_secret, cfg.token_cache)
-		password = _require_encryption_password(cfg) if args.encrypt else None
+		password = cfg.encryption_password
+		if args.encrypt:
+			password = _require_encryption_password(cfg)
+		
+		# 将远程路径拆分为目录部分和文件部分，目录部分作为 base 不加密
+		remote_parts = args.remote.replace("\\", "/").rstrip("/").split("/")
+		if len(remote_parts) > 1:
+			remote_base = "/".join(remote_parts[:-1])
+			remote_rel = remote_parts[-1]
+		else:
+			remote_base = ""
+			remote_rel = args.remote
+
 		try:
 			res = upload_file(
 				cfg.app_name,
 				access_token,
 				args.local,
-				args.remote,
+				remote_rel,
 				chunk_size=args.chunk_size,
 				encrypt=args.encrypt,
 				encrypt_filename=args.encrypt_filename,
 				password=password,
 				async_concurrency=args.concurrency,
+				remote_base=remote_base,
 			)
 			print("上传结果：")
 			print(summarize_api_result(res) if isinstance(res, dict) else res)
@@ -278,7 +293,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 	if args.cmd == "watch":
 		# 监听目录变化并自动上传
-		password = _require_encryption_password(cfg) if args.encrypt else None
+		password = cfg.encryption_password
+		if args.encrypt:
+			password = _require_encryption_password(cfg)
 		default_config = os.path.abspath("./backup_plan.json")
 		config_path = args.config or (default_config if os.path.exists(default_config) else "")
 		if config_path:
@@ -286,7 +303,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 			if not mappings:
 				raise SystemExit("配置文件中未找到可监听的目录映射")
 			primary_watch_dir = mappings[0][0]
-			watch_mappings = [(local, remote, excludes) for local, remote, excludes, _, _ in mappings]
+			watch_mappings = mappings
 			watch_directories(
 				WatchConfig(
 					app_name=cfg.app_name,
@@ -299,8 +316,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 					encrypt_filename=args.encrypt_filename,
 					password=password,
 					async_concurrency=args.concurrency,
-				)
-				,
+				),
 				watch_mappings,
 			)
 		else:
@@ -409,7 +425,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 		return 0
 
 	if args.cmd == "check":
-		password = _require_encryption_password(cfg) if args.encrypt else None
+		password = cfg.encryption_password
+		if args.encrypt:
+			password = _require_encryption_password(cfg)
 		default_config = os.path.abspath("./backup_plan.json")
 		config_path = args.config or (default_config if os.path.exists(default_config) else "")
 		if config_path:

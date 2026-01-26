@@ -22,6 +22,7 @@ AES128_KEY_LEN = 16  # AES-128 密钥长度（字节）
 # 文件名加密常量
 FILENAME_ENCRYPT_PREFIX = "NDB64_"
 FILENAME_SALT = b"ND_FILENAME_SALT"  # 固定盐实现确定性加密
+ENCRYPTED_EXT = ".encrypted"
 
 
 @dataclass(frozen=True)
@@ -167,21 +168,44 @@ def decrypt_file(input_path: str, output_path: str, password: str) -> None:
 
 
 def encrypt_name(name: str, password: str) -> str:
-	"""对文件名或目录名进行确定性加密。"""
+	"""对文件名或目录名进行确定性加密。
+	
+	如果文件名以 .encrypted 结尾，则只加密前缀部分，保持后缀在最后。
+	"""
 	if not name:
 		return name
+	# 如果已经加密过，则不再加密，避免重复加密指定的 remotename
+	if name.startswith(FILENAME_ENCRYPT_PREFIX):
+		return name
+
+	suffix = ""
+	if name.endswith(ENCRYPTED_EXT):
+		name = name[: -len(ENCRYPTED_EXT)]
+		suffix = ENCRYPTED_EXT
+
+	if not name:
+		return suffix
+
 	key = _derive_aes128_key(password, FILENAME_SALT)
 	# 使用固定 nonce 以实现确定性加密（同一原始文件名对应同一加密后文件名）
 	cipher = AES.new(key, AES.MODE_CTR, nonce=b"\x00" * NONCE_LEN)
 	encrypted = cipher.encrypt(name.encode("utf-8"))
 	# 使用 urlsafe base64 以确保网盘路径兼容性，去掉末尾的 '='
-	return FILENAME_ENCRYPT_PREFIX + base64.urlsafe_b64encode(encrypted).decode("utf-8").rstrip("=")
+	return FILENAME_ENCRYPT_PREFIX + base64.urlsafe_b64encode(encrypted).decode("utf-8").rstrip("=") + suffix
 
 
 def decrypt_name(encrypted_name: str, password: str) -> str:
-	"""对加密的文件名或目录名进行解密。"""
+	"""对加密的文件名或目录名进行解密。
+	
+	如果加密文件名以 .encrypted 结尾，则剥离该后缀。
+	返回解密后的原始名称（不含 .encrypted 后缀）。
+	"""
+	if encrypted_name.endswith(ENCRYPTED_EXT):
+		encrypted_name = encrypted_name[: -len(ENCRYPTED_EXT)]
+
 	if not encrypted_name.startswith(FILENAME_ENCRYPT_PREFIX):
 		return encrypted_name
+
 	key = _derive_aes128_key(password, FILENAME_SALT)
 	encoded = encrypted_name[len(FILENAME_ENCRYPT_PREFIX) :]
 	# 补齐 base64 padding
@@ -200,16 +224,35 @@ def encrypt_path(path: str, password: str) -> str:
 	"""对路径进行分段加密。
 	
 	例如 "a/b/c.txt" -> "NDB64_xxx/NDB64_yyy/NDB64_zzz"
+	
+	针对百度网盘特殊处理：
+	- 不加密 /apps 目录以及紧随其后的应用名称目录
+	- 不加密已经包含 NDB64_ 前缀的部分（例如用户指定的 remotename）
 	"""
 	if not path:
 		return path
 	# 统一使用正斜杠并分割
 	parts = path.replace("\\", "/").split("/")
 	encrypted_parts = []
-	for p in parts:
+	
+	# 识别百度网盘标准路径格式 /apps/AppName/...
+	skip_count = 0
+	is_absolute = path.startswith("/")
+	if is_absolute and len(parts) > 2 and parts[1] == "apps":
+		skip_count = 3  # "", "apps", "app_name"
+	elif not is_absolute and len(parts) > 1 and parts[0] == "apps":
+		skip_count = 2  # "apps", "app_name"
+
+	for i, p in enumerate(parts):
 		if not p:
 			encrypted_parts.append("")
 			continue
+		
+		# 在跳过范围内，或者已经加密过，则保持原样
+		if i < skip_count or p.startswith(FILENAME_ENCRYPT_PREFIX):
+			encrypted_parts.append(p)
+			continue
+			
 		encrypted_parts.append(encrypt_name(p, password))
 	return "/".join(encrypted_parts)
 

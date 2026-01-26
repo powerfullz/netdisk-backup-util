@@ -18,6 +18,7 @@ from encryption import (
 	iter_encrypted_chunks,
 	prepare_encryption_meta,
 	encrypt_path,
+	ENCRYPTED_EXT,
 )
 from utils import compute_block_md5_list, iter_file_chunks, normalize_remote_path, summarize_api_result, is_timeout_error
 
@@ -63,13 +64,20 @@ class UploadConfig(Protocol):
 @dataclass(frozen=True)
 class UploadTask:
 	local_path: str
-	remote_path: str
-	rel_path: str
+	remote_base: str
+	remote_rel: str
 	stable_info: Tuple[int, int]
 	encrypt: bool
 	encrypt_filename: bool = False
 	timestamp: float = 0.0
 	event_type: str = "created"
+
+	@property
+	def remote_path(self) -> str:
+		"""兼容旧代码：返回拼接后的远程路径"""
+		if not self.remote_base:
+			return self.remote_rel
+		return f"{self.remote_base}/{self.remote_rel}"
 
 
 def upload_file(
@@ -84,6 +92,7 @@ def upload_file(
 	password: str | None = None,
 	request_timeout: float | tuple[float, float] | None = None,
 	async_concurrency: int = 3,
+	remote_base: str = "",
 ) -> dict:
 	return _upload_to_path(
 		app_name,
@@ -97,6 +106,7 @@ def upload_file(
 		request_timeout=request_timeout,
 		replace_on_conflict=True,
 		async_concurrency=async_concurrency,
+		remote_base=remote_base,
 	)
 
 
@@ -108,6 +118,7 @@ def upload_with_retry(
 	*,
 	encrypt: bool | None = None,
 	encrypt_filename: bool | None = None,
+	remote_base: str = "",
 ) -> dict:
 	last_exc: Exception | None = None
 	# 优先使用显式指定的加密选项，否则回退到全局配置
@@ -127,6 +138,7 @@ def upload_with_retry(
 				password=cfg.password,
 				request_timeout=cfg.request_timeout,
 				async_concurrency=cfg.async_concurrency,
+				remote_base=remote_base,
 			)
 		except KeyboardInterrupt:
 			print("检测到中断，停止上传。")
@@ -149,9 +161,10 @@ def upload_task_with_retry(cfg: UploadConfig, access_token: str, task: UploadTas
 		cfg,
 		access_token,
 		task.local_path,
-		task.remote_path,
+		task.remote_rel,
 		encrypt=task.encrypt,
 		encrypt_filename=task.encrypt_filename,
+		remote_base=task.remote_base,
 	)
 
 
@@ -199,11 +212,10 @@ def batch_upload_files(
 
 	upload_tasks = []
 	for local_path, rel_path, stable in file_list:
-		remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
 		task = UploadTask(
 			local_path=local_path,
-			remote_path=remote_rel,
-			rel_path=rel_path,
+			remote_base=base_remote,
+			remote_rel=rel_path,
 			stable_info=stable,
 			encrypt=cfg.encrypt,
 			encrypt_filename=cfg.encrypt_filename,
@@ -327,20 +339,24 @@ def _upload_to_path(
 	request_timeout: float | tuple[float, float] | None,
 	replace_on_conflict: bool,
 	async_concurrency: int,
+	remote_base: str = "",
 ) -> dict:
 	if not os.path.isfile(local_path):
 		raise SystemExit(f"本地文件不存在：{local_path}")
 
 	if encrypt_filename and password:
 		remote_path = encrypt_path(remote_path, password)
+		if remote_base:
+			# 如果提供了 remote_base，则将其前置且不加密
+			remote_path = f"{remote_base}/{remote_path}"
 
 	remote_path = normalize_remote_path(app_name, remote_path)
 	meta = None
 	if encrypt:
 		if not password:
 			raise SystemExit("启用加密上传时必须提供密码")
-		if not remote_path.endswith(".encrypted"):
-			remote_path += ".encrypted"
+		if not remote_path.endswith(ENCRYPTED_EXT):
+			remote_path += ENCRYPTED_EXT
 		meta = prepare_encryption_meta(local_path, chunk_size)
 
 	if encrypt and meta:
@@ -457,6 +473,7 @@ def _upload_to_path(
 				remote_path,
 				chunk_size=chunk_size,
 				encrypt=encrypt,
+				encrypt_filename=encrypt_filename,
 				password=password,
 				request_timeout=request_timeout,
 				async_concurrency=async_concurrency,
@@ -516,6 +533,7 @@ def _replace_by_temp_upload(
 	*,
 	chunk_size: int,
 	encrypt: bool,
+	encrypt_filename: bool,
 	password: str | None,
 	request_timeout: float | tuple[float, float] | None,
 	async_concurrency: int,
@@ -533,6 +551,7 @@ def _replace_by_temp_upload(
 		temp_path,
 		chunk_size=chunk_size,
 		encrypt=encrypt,
+		encrypt_filename=encrypt_filename,
 		password=password,
 		request_timeout=request_timeout,
 		replace_on_conflict=False,

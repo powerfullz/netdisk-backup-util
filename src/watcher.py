@@ -147,7 +147,7 @@ def _record_failed_upload(cfg: WatchConfig, task: UploadTask, exc: Exception) ->
 			cfg.failed_log_path,
 			local_path=task.local_path,
 			remote_path=task.remote_path,
-			rel_path=task.rel_path,
+			rel_path=task.remote_rel,
 			encrypt=task.encrypt,
 			encrypt_filename=task.encrypt_filename,
 			mtime_ns=task.stable_info[0],
@@ -219,7 +219,7 @@ def _make_event_handler(ctx: HandlerContext) -> FileSystemEventHandler:
 
 
 
-def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str, ...]]]) -> None:
+def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str, ...], bool, bool]]) -> None:
 	if not mappings:
 		raise SystemExit("未提供任何需要监听的目录")
 
@@ -351,7 +351,7 @@ def watch_directories(cfg: WatchConfig, mappings: list[tuple[str, str, Tuple[str
 
 
 def watch_directory(cfg: WatchConfig) -> None:
-	watch_directories(cfg, [(cfg.watch_dir, "", tuple())])
+	watch_directories(cfg, [(cfg.watch_dir, "", tuple(), cfg.encrypt, cfg.encrypt_filename)])
 
 
 def _ensure_root_state(state: dict, root_key: str, base_remote: str, encrypt: bool) -> dict:
@@ -455,7 +455,7 @@ def _initial_full_sync(
 					_update_state(
 						state,
 						root_key,
-						task.rel_path,
+						task.remote_rel,
 						task.stable_info,
 						task.encrypt,
 						task.encrypt_filename,
@@ -478,11 +478,10 @@ def _initial_full_sync(
 					continue
 				if _should_skip_upload(state, root_key, rel_path, stable, cfg.encrypt, cfg.encrypt_filename):
 					continue
-				remote_rel = f"{base_remote}/{rel_path}" if base_remote else rel_path
 				task = UploadTask(
 					local_path=local_path,
-					remote_path=remote_rel,
-					rel_path=rel_path,
+					remote_base=base_remote,
+					remote_rel=rel_path,
 					stable_info=stable,
 					encrypt=cfg.encrypt,
 					encrypt_filename=cfg.encrypt_filename,
@@ -533,8 +532,8 @@ def _add_to_batch_upload(ctx: HandlerContext, path: str, rel_path: str, stable: 
 	# 更新待处理事件
 	_pending_events[path] = UploadTask(
 		local_path=path,
-		remote_path=rel_remote,
-		rel_path=rel_path,
+		remote_base=ctx.base_remote,
+		remote_rel=rel_path,
 		stable_info=stable,
 		encrypt=ctx.cfg.encrypt,
 		encrypt_filename=ctx.cfg.encrypt_filename,
@@ -597,7 +596,7 @@ def process_current_batch(ctx: HandlerContext) -> None:
 			_update_state(
 				ctx.state,
 				ctx.root_key,
-				task.rel_path,
+				task.remote_rel,
 				task.stable_info,
 				task.encrypt,
 				task.encrypt_filename,
