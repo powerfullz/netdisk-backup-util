@@ -1,5 +1,8 @@
 ## netdisk-backup-util
 
+> [!WARNING]
+> 不再维护，推荐直接使用 OpenList 挂载百度网盘为 WebDAV，并使用 rsync 进行目录备份和同步。
+
 Working In Progress....
 
 这个仓库内置了一个通过 OpenAPI Generator 生成的百度网盘（xpan）Python SDK（目录 `openapi_client/`）。
@@ -66,7 +69,7 @@ Working In Progress....
 
 - `--local` 是本地文件路径
 - `--remote` 如果是相对路径（例如 `a.txt`），脚本会自动拼成：
-	- `/apps/<BAIDU_APP_NAME>/a.txt`
+ 	- `/apps/<BAIDU_APP_NAME>/a.txt`
 - 如果你直接传绝对路径（以 `/` 开头），脚本会按原样使用
 
 上传流程对应百度网盘 xpan 的标准三步：
@@ -148,15 +151,15 @@ JSON 配置示例：
 
 ```
 {
-	"watch": [
-		{
-			"local": "D:/Backup/Photos",
-			"remote": "photos",
-			"exclude": ["./photos/thumbnails"],
-			"encrypt": true,
-			"encrypt_filename": true
-		}
-	]
+ "watch": [
+  {
+   "local": "D:/Backup/Photos",
+   "remote": "photos",
+   "exclude": ["./photos/thumbnails"],
+   "encrypt": true,
+   "encrypt_filename": true
+  }
+ ]
 }
 ```
 
@@ -205,7 +208,7 @@ JSON 配置示例：
 - 在 `.env` 填写：`BAIDU_APP_KEY`、`BAIDU_SECRET_KEY`、`BAIDU_APP_NAME`
 - 如需加密上传，添加 `FILE_ENCRYPTION_PASSWORD`
 - 准备待监控目录（默认挂载 `./watch`）
- - 根据需要调整 `backup_plan.json`（容器内映射到 `/app/backup_plan.json`）
+- 根据需要调整 `backup_plan.json`（容器内映射到 `/app/backup_plan.json`）
 
 启动：
 
@@ -252,4 +255,3 @@ JSON 配置示例：
 
 - 网络问题：重试通常可恢复
 - 文件过大：默认分片 4MB，脚本通过 `--chunk-size` 可调整（一般不建议改）
-
